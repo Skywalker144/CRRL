@@ -1,0 +1,99 @@
+{
+  "champion": "ahri",
+  "patch": "26.23",
+  "client_version": "16.23",
+  "level": 6,
+  "ranks": {
+    "q": 3,
+    "w": 1,
+    "e": 1,
+    "r": 1
+  },
+  "arena": {
+    "radius": 1000,
+    "spawn_min": 650,
+    "spawn_max": 950,
+    "hz": 30,
+    "decision_ticks": 2,
+    "delay_ticks": 6,
+    "limit": 60,
+    "tail_seconds": 15
+  },
+  "stats": {
+    "hp": 590.0,
+    "hp_growth": 104.0,
+    "hp5": 2.5,
+    "hp5_growth": 0.6,
+    "ad": 53.0,
+    "ad_growth": 3.0,
+    "armor": 21.0,
+    "armor_growth": 4.2,
+    "mr": 30.0,
+    "mr_growth": 1.3,
+    "attack_speed": 0.668,
+    "attack_speed_ratio": 0.625,
+    "attack_speed_growth": 0.022,
+    "windup": 0.2,
+    "speed": 330.0,
+    "attack_range": 550.0,
+    "radius": 65,
+    "pathing_radius": 35.0,
+    "select_radius": 100.0,
+    "attack_leash": 300,
+    "missile_speed": 1750,
+    "followup_range": 0
+  },
+  "resource": {
+    "type": "mana",
+    "max": 516.75,
+    "regen": 11.16
+  },
+  "passive": {
+    "damage": 52.647059
+  },
+  "q": {
+    "cooldown": 7,
+    "cast": 0.25,
+    "cost": 75,
+    "range": 900,
+    "radius": 100,
+    "speed": 1550,
+    "damage": 85
+  },
+  "w": {
+    "cooldown": 9,
+    "cost": 30,
+    "range": 550,
+    "radius": 24,
+    "speed": 1400,
+    "damage": 40,
+    "duration": 2.5,
+    "fraction": 0.4,
+    "bonus_range": 725,
+    "repeat_damage": 0.4
+  },
+  "e": {
+    "cooldown": 12,
+    "cast": 0.25,
+    "cost": 60,
+    "range": 1000,
+    "radius": 60,
+    "speed": 1550,
+    "damage": 80,
+    "duration": 1.2
+  },
+  "r": {
+    "cooldown": 140,
+    "cost": 100,
+    "range": 500,
+    "radius": 600,
+    "speed": 1400,
+    "damage": 75,
+    "duration": 15,
+    "move_speed": 1200
+  },
+  "flash": {
+    "cooldown": 300,
+    "max": 400
+  }
+}

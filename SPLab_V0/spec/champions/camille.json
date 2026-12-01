@@ -1,0 +1,101 @@
+{
+  "champion": "camille",
+  "patch": "26.23",
+  "client_version": "16.23",
+  "level": 6,
+  "ranks": {
+    "q": 3,
+    "w": 1,
+    "e": 1,
+    "r": 1
+  },
+  "arena": {
+    "radius": 1000,
+    "spawn_min": 650,
+    "spawn_max": 950,
+    "hz": 30,
+    "decision_ticks": 2,
+    "delay_ticks": 6,
+    "limit": 60,
+    "tail_seconds": 15
+  },
+  "stats": {
+    "hp": 650.0,
+    "hp_growth": 99.0,
+    "hp5": 8.5,
+    "hp5_growth": 0.8,
+    "ad": 68.0,
+    "ad_growth": 3.8,
+    "armor": 35.0,
+    "armor_growth": 4.5,
+    "mr": 32.0,
+    "mr_growth": 2.05,
+    "attack_speed": 0.644,
+    "attack_speed_ratio": 0.644,
+    "attack_speed_growth": 0.025,
+    "windup": 0.193299,
+    "speed": 340.0,
+    "attack_range": 125.0,
+    "radius": 65,
+    "pathing_radius": 35.0,
+    "select_radius": 100.0,
+    "attack_leash": 300,
+    "missile_speed": 0,
+    "followup_range": 0
+  },
+  "resource": {
+    "type": "mana",
+    "max": 580.4,
+    "regen": 11.1125
+  },
+  "passive": {
+    "cooldown": 14,
+    "heal": 0.1
+  },
+  "q": {
+    "cooldown": 7,
+    "cost": 25,
+    "range": 50,
+    "ad": 0.3,
+    "duration": 3.5,
+    "fraction": 0.6,
+    "move_speed": 0.3
+  },
+  "w": {
+    "cooldown": 12,
+    "cast": 1.1,
+    "cost": 50,
+    "range": 650,
+    "inner_radius": 325,
+    "angle": 1.2217304763960306,
+    "damage": 60,
+    "ad": 0,
+    "duration": 2,
+    "fraction": 0.07,
+    "bonus_ad": 0.6
+  },
+  "e": {
+    "cooldown": 16,
+    "cost": 70,
+    "range": 800,
+    "speed": 1400,
+    "damage": 60,
+    "ad": 0,
+    "duration": 0.75,
+    "bonus_ad": 0.75
+  },
+  "r": {
+    "cooldown": 140,
+    "cast": 0.5,
+    "cost": 100,
+    "range": 475,
+    "radius": 425,
+    "duration": 2.5,
+    "damage": 0,
+    "fraction": 0.04
+  },
+  "flash": {
+    "cooldown": 300,
+    "max": 400
+  }
+}

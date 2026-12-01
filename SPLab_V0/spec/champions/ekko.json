@@ -1,0 +1,110 @@
+{
+  "champion": "ekko",
+  "patch": "26.23",
+  "client_version": "16.23",
+  "level": 6,
+  "ranks": {
+    "q": 3,
+    "w": 1,
+    "e": 1,
+    "r": 1
+  },
+  "arena": {
+    "radius": 1000,
+    "spawn_min": 650,
+    "spawn_max": 950,
+    "hz": 30,
+    "decision_ticks": 2,
+    "delay_ticks": 6,
+    "limit": 60,
+    "tail_seconds": 15
+  },
+  "stats": {
+    "hp": 655,
+    "hp_growth": 99,
+    "hp5": 9,
+    "hp5_growth": 0.9,
+    "ad": 58,
+    "ad_growth": 3,
+    "armor": 32,
+    "armor_growth": 4.2,
+    "mr": 32,
+    "mr_growth": 2.05,
+    "attack_speed": 0.688,
+    "attack_speed_ratio": 0.625,
+    "attack_speed_growth": 0.033,
+    "windup": 0.1625,
+    "speed": 340,
+    "attack_range": 125,
+    "radius": 65,
+    "pathing_radius": 35,
+    "select_radius": 120,
+    "attack_leash": 300,
+    "missile_speed": 0,
+    "followup_range": 425
+  },
+  "resource": {
+    "type": "mana",
+    "max": 556.5,
+    "regen": 10.16
+  },
+  "passive": {
+    "cooldown": 4,
+    "damage": 80,
+    "heal": 100,
+    "duration": 2.5,
+    "speed": 0.6
+  },
+  "q": {
+    "cooldown": 8,
+    "cost": 60,
+    "cast": 0.25,
+    "range": 1075,
+    "missile_range": 700,
+    "radius": 60,
+    "inner_radius": 165,
+    "speed": 1650,
+    "damage": 110,
+    "return_damage": 90,
+    "return_speed": 2300,
+    "duration": 1.75,
+    "fraction": 0.5
+  },
+  "w": {
+    "cooldown": 22,
+    "cost": 30,
+    "range": 1600,
+    "radius": 375,
+    "damage": 100,
+    "duration": 2.25,
+    "fraction": 0.03
+  },
+  "e": {
+    "cooldown": 9,
+    "cost": 40,
+    "range": 325,
+    "speed": 1400,
+    "damage": 50,
+    "duration": 3
+  },
+  "r": {
+    "cooldown": 110,
+    "cost": 100,
+    "cast": 0.5,
+    "radius": 375,
+    "damage": 200,
+    "fraction": 0.2
+  },
+  "flash": {
+    "cooldown": 300,
+    "max": 400
+  },
+  "reference": {
+    "data_dragon": "https://ddragon.leagueoflegends.com/cdn/16.23.1/data/en_US/champion/Ekko.json",
+    "client_record": "https://raw.communitydragon.org/16.23/game/data/characters/ekko/ekko.bin.json",
+    "arena_adaptations": [
+      "Q distinguishes the 1075 range indicator from the 950 outbound missile distance and uses a homing return after the slow zone ends.",
+      "R rewinds position from exactly 120 physics ticks before activation and heals flat base plus actual health damage taken."
+    ]
+  }
+}

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#171923">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'nonce-lolrl-three'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'">
+  <link rel="icon" href="/static/champions/art/portrait.svg" type="image/svg+xml">
+  <script type="importmap" nonce="lolrl-three">
+    {
+      "imports": {
+        "three": "/static/vendor/build/three.module.min.js",
+        "three/addons/": "/static/vendor/examples/jsm/",
+        "/static/animation.js": "/static/animation.js?v=lol4",
+        "/static/arena.js": "/static/arena.js?v=lol4",
+        "/static/camera.js": "/static/camera.js?v=lol4",
+        "/static/effects.js": "/static/effects.js?v=lol4",
+        "/static/fighter.js": "/static/fighter.js?v=lol4",
+        "/static/overlay.js": "/static/overlay.js?v=lol4",
+        "/static/scene.js": "/static/scene.js?v=lol4",
+        "/static/world-effects.js": "/static/world-effects.js?v=lol4",
+        "/static/champions/ability-icons.js": "/static/champions/ability-icons.js?v=lol4",
+        "/static/champions/rig.js": "/static/champions/rig.js?v=lol4",
+        "/static/champions/hwei.js": "/static/champions/hwei.js?v=lol4"
+      }
+    }
+  </script>
+  <title>环形竞技场 · 单挑对决</title>
+  <link rel="stylesheet" href="/static/style.css?v=lol4">
+</head>
+<body>
+  <header>
+    <a class="brand" href="/" aria-label="环形竞技场首页"><span class="mark"></span>环形竞技场</a>
+    <nav aria-label="模式">
+      <button id="liveTab" class="tab active" aria-pressed="true">实时对决</button>
+      <button id="replayTab" class="tab" aria-pressed="false">回放浏览</button>
+    </nav>
+    <div class="connection"><span id="light"></span><span id="connection">本地服务</span></div>
+  </header>
+  <main>
+    <div class="heading">
+      <div><h1 id="heading">单挑对决</h1><p id="subtitle">右键走位，A 后左键攻击移动，Q W E R F 智能施法。</p></div>
+      <div class="tag"><span>擂台半径</span><strong id="radius">1000</strong><span>码</span></div>
+    </div>
+    <div class="layout">
+      <section class="field panel" id="battle" aria-label="竞技场">
+        <div class="matchbar">
+          <div><i class="team blue"></i><strong id="seat0">玩家</strong></div>
+          <time id="clock">01:00</time>
+          <div class="right-seat"><strong id="seat1">AI</strong><i class="team red"></i></div>
+        </div>
+        <div class="board">
+          <canvas id="arena" aria-label="对局地图" tabindex="0"></canvas>
+          <canvas id="arenaOverlay" aria-hidden="true"></canvas>
+          <div id="startupNotice" class="result" role="status">正在加载竞技场…</div>
+          <div id="result" class="result" hidden></div>
+          <div id="webglNotice" class="result" role="status" hidden>此浏览器未启用 WebGL 2</div>
+          <div class="camera" id="replayCamera" hidden>
+            <button id="focus" class="small active" aria-pressed="true">跟随</button>
+            <button id="global" class="small" aria-pressed="false">擂台中心</button>
+          </div>
+          <button id="fullscreen" class="small fullscreen-button" disabled>全屏</button>
+        </div>
+        <div class="live-dock" id="liveCamera">
+          <div class="dock-camera">
+            <span id="cameraStatus">自由视角</span>
+            <span>按住 <kbd>空格</kbd> 跟随 · 移至屏幕边缘平移</span>
+          </div>
+          <div class="player-hud" aria-label="己方技能和生命">
+            <div class="portrait">
+              <img id="portrait" alt="">
+              <span id="hudLevel">6</span>
+            </div>
+            <div class="hud-main">
+              <div class="ability-row">
+                <div class="ability-slot"><div class="ability utility" data-ability="P"><img alt=""><kbd>P</kbd><span class="ability-state">–</span></div><span class="ability-name"></span></div>
+                <div class="ability-slot"><div class="ability" id="abilityQ" data-ability="Q"><img alt=""><kbd>Q</kbd><span class="ability-state">–</span><small id="qStage"></small></div><span class="ability-name"></span></div>
+                <div class="ability-slot"><div class="ability" data-ability="W"><img alt=""><kbd>W</kbd><span class="ability-state">–</span><small></small></div><span class="ability-name"></span></div>
+                <div class="ability-slot"><div class="ability" data-ability="E"><img alt=""><kbd>E</kbd><span class="ability-state">–</span><small></small></div><span class="ability-name"></span></div>
+                <div class="ability-slot"><div class="ability" data-ability="R"><img alt=""><kbd>R</kbd><span class="ability-state">–</span><small></small></div><span class="ability-name"></span></div>
+                <div class="ability-slot"><div class="ability utility" data-ability="F"><img alt=""><kbd>F</kbd><span class="ability-state">–</span></div><span class="ability-name"></span></div>
+              </div>
+              <div class="hud-health" id="hudHealth" role="meter" aria-label="己方生命" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div id="hudFill"></div><div id="hudShields" aria-hidden="true"></div><span id="hudHp">–</span>
+              </div>
+              <div class="resource" id="hudResource" role="meter" aria-valuemin="0" aria-valuemax="100" hidden>
+                <span class="resource-fill"></span><span class="resource-value"></span>
+              </div>
+              <p id="hudBuff" class="hud-buff" hidden></p>
+              <dl class="hud-stats">
+                <div title="攻击力"><dt>AD</dt><dd id="stat-ad">–</dd></div>
+                <div title="攻击速度"><dt>AS</dt><dd id="stat-as">–</dd></div>
+                <div title="移动速度"><dt>MS</dt><dd id="stat-ms">–</dd></div>
+                <div><dt>射程</dt><dd id="stat-range">–</dd></div>
+              </dl>
+            </div>
+          </div>
+          <div class="dock-input">
+            <span id="attackHint"><kbd>A</kbd> 后左键攻击移动</span>
+            <span id="viewScale">视距 2250 · 横向 2912 码</span>
+            <label class="check"><input id="quickAttack" type="checkbox"> 一键 A 快捷攻击移动</label>
+            <label class="check"><input id="ghost" type="checkbox"> AI 延迟视角</label>
+          </div>
+        </div>
+        <div class="timeline controls" id="timeline" hidden>
+          <button id="back" aria-label="上一帧">−1 帧</button>
+          <button id="play">播放</button>
+          <button id="next" aria-label="下一帧">+1 帧</button>
+          <input type="range" id="scrub" min="0" max="0" value="0" aria-label="回放时间轴">
+          <output id="frameTime">0.00 s</output>
+          <select id="replaySpeed" aria-label="回放倍速">
+            <option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option>
+          </select>
+        </div>
+      </section>
+
+      <aside>
+        <section class="panel setup" id="liveSetup">
+          <h2>对局设置</h2>
+          <label>对手<select id="opponent"></select></label>
+          <div class="pair">
+            <label><span id="playerChampionLabel">己方英雄</span><select id="playerChampion" aria-labelledby="playerChampionLabel"></select></label>
+            <label><span id="opponentChampionLabel">对手英雄</span><select id="opponentChampion" aria-labelledby="opponentChampionLabel"></select></label>
+          </div>
+          <div class="pair">
+            <label>策略<select id="temperature"><option value=".7">采样 · 0.7</option><option value="0">贪心</option><option value="1">采样 · 1.0</option></select></label>
+            <label>速度<select id="speed"><option value="1">1.0×</option><option value=".5">0.5×</option></select></label>
+          </div>
+          <button class="primary" id="start" disabled>开始对局</button>
+          <button id="save" disabled>保存回放</button>
+        </section>
+        <section class="panel setup" id="replaySetup" hidden>
+          <h2>回放库</h2>
+          <label>选择回放<select id="replays"></select></label>
+          <button class="primary" id="load">加载回放</button>
+          <button id="refresh">刷新回放库</button>
+        </section>
+        <section class="panel status" aria-label="战斗状态">
+          <div class="status-title"><h2>战斗状态</h2><span id="delay">200 ms 延迟</span></div>
+          <div id="fighters"></div>
+        </section>
+        <section class="panel intent" aria-label="AI 策略">
+          <h2>AI 策略<span id="intentValue">–</span></h2>
+          <div id="intentBars"><p>对局开始后显示动作概率。</p></div>
+        </section>
+      </aside>
+      <section class="panel trend" aria-label="胜率预测曲线">
+        <div class="trend-title"><h2>模型胜率预测</h2><span id="trendValue">–</span></div>
+        <canvas id="chart" aria-label="胜率随时间变化"></canvas>
+      </section>
+    </div>
+    <p id="notice" role="status" aria-live="polite"></p>
+  </main>
+  <!-- The WebGL URLs bypass unversioned resources cached by the 2D client. -->
+  <script type="module" nonce="lolrl-three">
+    const notice = document.getElementById("startupNotice");
+    import("/static/app.js?v=lol4").then(() => {
+      notice.hidden = true;
+    }).catch(error => {
+      notice.textContent = "竞技场加载失败，请刷新重试。";
+      console.error(error);
+    });
+  </script>
+</body>
+</html>

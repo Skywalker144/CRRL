@@ -1,0 +1,109 @@
+"""Vectorized CR sessions. crforge owns the native worker threads."""
+
+import numpy as np
+
+from ..base import Observation, Transition
+from .arena import Arena
+from .catalog import CLASSIC_DECKS
+from .targets import LeagueTargets
+
+
+def deal_plan(catalog, deck, seeds, batch_seed):
+    if deck == "classic6":
+        return catalog.classic_plan(seeds, batch_seed)
+    if deck == "random":
+        return {}
+    cards = CLASSIC_DECKS[deck]
+    return {int(seed): (cards, cards) for seed in seeds}
+
+
+def potential(arena):
+    hp = arena.tower_hp()[:, :3].reshape(-1, 2, 3)
+    princess = hp[..., 1:]
+    delta = princess[:, 0].sum(1) - princess[:, 1].sum(1)
+    crowns = arena.get("crowns") - arena.get("crowns_enemy")
+    return 0.4 * np.column_stack((delta, -delta)).reshape(-1) + 0.25 * crowns, hp[..., 0], (princess <= 0).any(2)
+
+
+class ArenaSession:
+    def __init__(self, adapter, games, seed, training):
+        self.adapter = adapter
+        self.arena = Arena(games, adapter.config.environment.threads, fast_headers=True,
+                           catalog=adapter.catalog)
+        self.seeds = np.random.default_rng(seed).integers(0, 2 ** 31, size=games)
+        self.training = training
+        self.done = np.zeros(games, dtype=bool)
+        self.target_collector = None
+        try:
+            self.arena.plan = deal_plan(adapter.catalog, adapter.config.environment.deck, self.seeds, seed)
+            if training:
+                self.arena.flip_seed = adapter.config.run.seed
+            self.arena.reset(self.seeds)
+            if training and adapter.config.train.auxiliary_weight:
+                self.target_collector = LeagueTargets(self.arena)
+            self.shaping = training and adapter.config.train.shape_weight > 0
+            if self.shaping:
+                self.previous = potential(self.arena)
+        except BaseException:
+            self.close()
+            raise
+
+    def observe(self, *, training=False):
+        if training and self.target_collector:
+            self.target_collector.record(self.arena)
+        return Observation(self.arena.observe(), {})
+
+    def step(self, actions):
+        arena = self.arena
+        cmd, pos = actions.T
+        native = np.where(cmd == 0, 0, 1 + (cmd - 1) * 576 + pos)
+        live = ~self.done.repeat(2)
+        available = arena.available_elixir() if self.shaping else None
+        arena.advance(np.where(live, native, 0))
+        if np.any(arena.failed):
+            raise RuntimeError(f"CR simulator rejected trajectory: {arena.incidents}")
+        if self.target_collector:
+            self.target_collector.record_plays(arena, live)
+        done = arena.v.dones.astype(bool) & ~self.done
+        self.done |= done
+        scores = arena.v.rewards
+        if np.any(scores[done, 0] != -scores[done, 1]):
+            raise RuntimeError("CR expected complementary rewards")
+        reward = np.zeros(len(native), dtype=np.float32)
+        if self.shaping:
+            before, before_king, open_lane = self.previous
+            self.previous = potential(arena)
+            after, after_king, _ = self.previous
+            king = (after_king - before_king) * open_lane
+            delta = 0.2 * (king[:, 0] - king[:, 1])
+            spill = 0.001 * ((cmd == 0) & (available >= 9.99))
+            reward = ((after - before + np.column_stack((delta, -delta)).reshape(-1) - spill) * live).astype(np.float32)
+        return Transition(done, (scores[:, 0] + 1) * 0.5, reward)
+
+    def bot(self, name, obs, seats):
+        if not hasattr(self, "_bots"):
+            self._bots = {}
+        if name not in self._bots:
+            if name == "ScriptedBot":
+                from crforge_env.scripted import ScriptedBot
+                bot = ScriptedBot()
+            elif name == "PekkaBot" and self.adapter.deck == CLASSIC_DECKS["pekka-bridge"]:
+                from .pekka_bot import PekkaBot
+                bot = PekkaBot()
+            else:
+                raise ValueError(f"{name} is unavailable for this deck")
+            self._bots[name] = bot.bind(self.arena.v)
+        bot = self._bots[name]
+        actions = []
+        for s in seats:
+            game, seat = divmod(int(s), 2)
+            seed = int(self.seeds[game])
+            tick = int(self.arena.get("tick")[s])
+            native = int(bot(self.arena.raw[s], self.arena.v.masks[game, seat], np.random.default_rng([seed, seat, tick])))
+            actions.append((0, 0) if native == 0 else (1 + (native - 1) // 576, (native - 1) % 576))
+        return np.array(actions, dtype=np.int64)
+
+    def close(self):
+        self.arena.close()
+
+

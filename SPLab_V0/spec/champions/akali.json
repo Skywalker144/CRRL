@@ -1,0 +1,115 @@
+{
+  "champion": "akali",
+  "patch": "26.23",
+  "client_version": "16.23",
+  "level": 6,
+  "ranks": {
+    "q": 3,
+    "w": 1,
+    "e": 1,
+    "r": 1
+  },
+  "arena": {
+    "radius": 1000,
+    "spawn_min": 650,
+    "spawn_max": 950,
+    "hz": 30,
+    "decision_ticks": 2,
+    "delay_ticks": 6,
+    "limit": 60,
+    "tail_seconds": 15
+  },
+  "stats": {
+    "hp": 600,
+    "hp_growth": 119,
+    "hp5": 9,
+    "hp5_growth": 0.9,
+    "ad": 62,
+    "armor": 23,
+    "armor_growth": 4.7,
+    "mr": 37,
+    "mr_growth": 2.05,
+    "attack_speed": 0.625,
+    "speed": 345,
+    "attack_range": 125,
+    "ad_growth": 3.3,
+    "attack_speed_ratio": 0.625,
+    "attack_speed_growth": 0.032,
+    "windup": 0.139,
+    "radius": 65,
+    "pathing_radius": 30.0,
+    "select_radius": 100.0,
+    "attack_leash": 300,
+    "missile_speed": 0,
+    "followup_range": 250
+  },
+  "resource": {
+    "type": "energy",
+    "max": 200.0,
+    "regen": 10
+  },
+  "passive": {
+    "damage": 50,
+    "heal": 0,
+    "bonus_ad": 0.6,
+    "range": 500,
+    "speed": 0.4
+  },
+  "q": {
+    "cooldown": 1.5,
+    "cast": 0.225,
+    "cost": 90,
+    "range": 500,
+    "damage": 95,
+    "ad": 0.65,
+    "inner_radius": 380,
+    "angle": 0.7853981633974483
+  },
+  "w": {
+    "cooldown": 20,
+    "range": 250,
+    "radius": 350,
+    "damage": 100,
+    "duration": 5,
+    "fraction": 0.3
+  },
+  "e": {
+    "cooldown": 16,
+    "cast": 0.25,
+    "cost": 30,
+    "range": 825,
+    "radius": 60,
+    "speed": 1800,
+    "damage": 70,
+    "inner_radius": 400,
+    "duration": 3,
+    "ad": 1,
+    "fraction": 0.3,
+    "move_speed": 1500
+  },
+  "r": {
+    "cooldown": 120,
+    "cast": 0.25,
+    "range": 675,
+    "radius": 110,
+    "speed": 1500,
+    "damage": 110,
+    "duration": 10,
+    "bonus_ad": 0.5,
+    "empowered_damage": 70,
+    "delay": 2.5,
+    "fraction": 0.3,
+    "return_speed": 3000
+  },
+  "flash": {
+    "cooldown": 300,
+    "max": 400
+  },
+  "reference": {
+    "data_dragon": "https://ddragon.leagueoflegends.com/cdn/16.23.1/data/en_US/champion/Akali.json",
+    "client_record": "https://raw.communitydragon.org/16.23/game/data/characters/akali/akali.bin.json",
+    "arena_adaptations": [
+      "Twilight Shroud uses a filled 350-unit circle as the arena approximation of the spreading smoke."
+    ]
+  }
+}

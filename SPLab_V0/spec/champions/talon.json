@@ -1,0 +1,110 @@
+{
+  "champion": "talon",
+  "patch": "26.23",
+  "client_version": "16.23",
+  "level": 6,
+  "ranks": {
+    "q": 3,
+    "w": 1,
+    "e": 1,
+    "r": 1
+  },
+  "arena": {
+    "radius": 1000,
+    "spawn_min": 650,
+    "spawn_max": 950,
+    "hz": 30,
+    "decision_ticks": 2,
+    "delay_ticks": 6,
+    "limit": 60,
+    "tail_seconds": 15
+  },
+  "stats": {
+    "hp": 658,
+    "hp_growth": 109,
+    "hp5": 8.5,
+    "hp5_growth": 0.75,
+    "ad": 68,
+    "armor": 30,
+    "armor_growth": 4.7,
+    "mr": 36,
+    "mr_growth": 2.05,
+    "attack_speed": 0.625,
+    "speed": 335,
+    "attack_range": 125,
+    "ad_growth": 3.1,
+    "attack_speed_ratio": 0.625,
+    "attack_speed_growth": 0.029,
+    "windup": 0.12375,
+    "radius": 65,
+    "pathing_radius": 35.0,
+    "select_radius": 120.0,
+    "attack_leash": 300,
+    "missile_speed": 0,
+    "followup_range": 0
+  },
+  "resource": {
+    "type": "mana",
+    "max": 546.15,
+    "regen": 10.76
+  },
+  "passive": {
+    "damage": 139,
+    "bonus_ad": 2.1
+  },
+  "q": {
+    "cooldown": 7,
+    "cast": 0.25,
+    "cost": 40,
+    "range": 575,
+    "inner_radius": 170,
+    "speed": 1400,
+    "damage": 105,
+    "bonus_ad": 1
+  },
+  "w": {
+    "cooldown": 9,
+    "cast": 0.25,
+    "cost": 50,
+    "range": 900,
+    "radius": 75,
+    "speed": 2571,
+    "damage": 50,
+    "angle": 0.3839724354,
+    "bonus_ad": 0.4,
+    "return_damage": 60,
+    "return_bonus_ad": 0.9,
+    "return_speed": 3000,
+    "delay": 0.7
+  },
+  "e": {
+    "cooldown": 2.0,
+    "range": 450,
+    "speed": 1400,
+    "duration": 12
+  },
+  "r": {
+    "cooldown": 100,
+    "cost": 100,
+    "range": 550,
+    "radius": 550,
+    "damage": 90,
+    "duration": 2.5,
+    "fraction": 0.4,
+    "bonus_ad": 1,
+    "line_width": 140,
+    "return_speed": 4000
+  },
+  "flash": {
+    "cooldown": 300,
+    "max": 400
+  },
+  "reference": {
+    "data_dragon": "https://ddragon.leagueoflegends.com/cdn/16.23.1/data/en_US/champion/Talon.json",
+    "client_record": "https://raw.communitydragon.org/16.23/game/data/characters/talon/talon.bin.json",
+    "arena_adaptations": [
+      "Assassin\u2019s Path uses eight circular-wall sectors with independent repeat lockouts.",
+      "Bleed damage is simulated over four physical ticks. Each Rake pass grants at most one wound."
+    ]
+  }
+}

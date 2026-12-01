@@ -1,0 +1,206 @@
+"""Single arm launch and publication around a committed update counter."""
+
+from dataclasses import replace
+from pathlib import Path
+import signal
+import time
+from uuid import uuid4
+import warnings
+
+from . import ROOT
+from .config import Config, validate_budget
+from .profiles import default_output, load_profile
+from .provenance import (append_metric, digest, lease, load, read_json, reconcile_metrics, save,
+                         snapshot_source, write_json)
+
+
+def launch_plan(profile, *, run_dir=None, updates=None, max_hours=None, device=None):
+    config, configured_output = load_profile(profile)
+    path = Path(run_dir).resolve() if run_dir else configured_output or default_output(profile)
+    if device is not None:
+        config = replace(config, run=replace(config.run, device=device)).validate()
+    updates = config.run.updates if updates is None else updates
+    hours = config.run.max_hours if max_hours is None else max_hours
+    validate_budget(updates, hours)
+    return config, path, updates, hours
+
+
+def complete(state: dict, updates: int | None, hours: float | None) -> bool:
+    return ((updates is not None and state["update"] >= updates)
+            or (hours is not None and state["elapsed"] >= hours * 3600))
+
+
+def saved_state(output: Path, config: Config):
+    name = "p2sro.json" if config.selfplay.league_mode == "p2sro" else "state.json"
+    path = output / name
+    if not path.exists():
+        return None
+    if read_json(output / "config.json") != config.serializable():
+        raise ValueError(f"Effective configuration differs from the run at {output}")
+    return read_json(path)
+
+
+def publish(output, policy, *, historical):
+    update = policy["update"]
+    path = output / "checkpoints" / f"update-{update:08d}.pt"
+    if historical and not path.exists():
+        save(path, policy)
+    save(output / "latest.pt", policy)
+    write_json(output / "publication.json", {"update": update})
+
+
+def run(config: Config, output: Path, updates: int | None, hours: float | None,
+        *, weights: Path | None = None, resume: bool = False):
+    from .core.league import GenerationalLeague, OpponentPool
+    from .core.p2sro import P2SRORunner
+    from .core.trainer import Trainer
+
+    if ROOT.is_relative_to(output.resolve()):
+        raise ValueError("Use a dedicated output directory within or outside the version source tree")
+    with lease(output / ".lock"):
+        mode = config.selfplay.league_mode
+        state = saved_state(output, config)
+        config_file = output / "config.json"
+        if state is not None and (not resume or weights is not None):
+            raise ValueError(f"{output} already has training state. Use --resume or a new output directory.")
+        if state is None and config_file.is_file():
+            if not resume or read_json(config_file) != config.serializable():
+                raise ValueError(f"Existing run initialization at {output} requires --resume with the same configuration")
+        if state is None and config_file.exists():
+            source = read_json(output / "initialization.json")
+            if weights is not None and str(weights.resolve()) != source["weights"]:
+                raise ValueError("Initialization weights differ from the recorded source")
+            weights = None if source["weights"] is None else Path(source["weights"])
+            if weights is not None and digest(weights) != source["sha256"]:
+                raise ValueError("Recorded initialization weights changed")
+        if state is None and not config_file.exists():
+            collisions = ("latest.pt", "metrics.jsonl", "checkpoints", "opponents", "population",
+                          "main", "active", "magnets")
+            if any((output / name).exists() for name in collisions):
+                raise ValueError(f"Existing artifacts at {output} require their original run configuration")
+            write_json(output / "initialization.json", {"weights": str(weights.resolve()) if weights else None,
+                                                        "sha256": digest(weights) if weights else None})
+            snapshot_source(output, ROOT, config.run.device)
+            write_json(config_file, config.serializable())
+
+        trainer = Trainer(config, output)
+        pool = None
+        league = None
+        p2sro = None
+        pointer = output / "state.json"
+        metrics_file = output / "metrics.jsonl"
+        if mode == "p2sro":
+            p2sro = P2SRORunner(trainer, output)
+            if state is None:
+                p2sro.initialize(weights)
+            else:
+                p2sro.reconcile()
+            state = p2sro.state
+        elif mode == "league":
+            league = GenerationalLeague(trainer, output, config.run.eval_pairs)
+            if state is None:
+                league.initialize(weights)
+                state = dict(league.state, elapsed=0.0, last_metric=None)
+                write_json(pointer, state)
+            else:
+                league.restore(state.copy())
+        else:
+            pool = OpponentPool(config.selfplay, output / "opponents")
+            if state is None:
+                trainer.reset("learner", config.run.seed, weights, reuse_initial=True)
+                if mode != "selfplay":
+                    pool.publish(0, trainer.policy())
+                initial = f".states/init-{uuid4().hex}.pt"
+                save(output / initial, trainer.state())
+                state = dict(update=0, elapsed=0.0, checkpoint=initial, pool=pool.state_dict(), last_metric=None)
+                write_json(pointer, state)
+            else:
+                trainer.restore(load(output / state["checkpoint"]))
+                pool.restore(state["pool"])
+
+        def deployment():
+            if p2sro:
+                return p2sro.deployment()
+            if league:
+                payload = load(output / league.state["active"]["main"])["policy"]
+                return dict(payload, update=state["update"])
+            return trainer.policy()
+
+        reconcile_metrics(metrics_file, state["update"], state["last_metric"])
+        publish(output, deployment(), historical=state["update"] % config.run.snapshot_every == 0
+                or complete(state, updates, hours))
+        if p2sro:
+            p2sro.publish_population()
+
+        stopping = False
+
+        def stop(*_):
+            nonlocal stopping
+            stopping = True
+
+        previous_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            elapsed_before, started = state["elapsed"], time.monotonic()
+
+            def elapsed():
+                return elapsed_before + time.monotonic() - started
+
+            while not stopping and not complete(state, updates, hours):
+                before = None
+                if p2sro:
+                    row = p2sro.step(elapsed)
+                elif league:
+                    before = set(league.state["active"].values())
+                    row = dict(league.step(), elapsed=elapsed())
+                    state = dict(league.state, elapsed=row["elapsed"], last_metric=row)
+                    write_json(pointer, state)
+                    for file in before - set(state["active"].values()):
+                        (output / file).unlink(missing_ok=True)
+                else:
+                    old_file = state["checkpoint"]
+                    opponents = pool.active(trainer.rng)
+                    row = dict(trainer.train(opponents, record=pool.record,
+                                             historical_ratio=config.selfplay.historical_ratio),
+                               elapsed=elapsed())
+                    if mode != "selfplay" and trainer.update % config.selfplay.snapshot_every == 0:
+                        pool.publish(trainer.update, trainer.policy())
+                    checkpoint = f".states/update-{trainer.update:08d}-{uuid4().hex}.pt"
+                    save(output / checkpoint, trainer.state())
+                    state = dict(update=trainer.update, elapsed=row["elapsed"], checkpoint=checkpoint,
+                                 pool=pool.state_dict(), last_metric=row)
+                    write_json(pointer, state)
+                    (output / old_file).unlink(missing_ok=True)
+                observation("metrics", lambda: append_metric(metrics_file, row))
+                done = complete(state, updates, hours)
+                historical = state["update"] % config.run.snapshot_every == 0 or done
+                deploy = deployment()
+                publish(output, deploy, historical=historical)
+                if p2sro:
+                    observation("population report", p2sro.publish_population)
+                if config.run.eval_every and state["update"] % config.run.eval_every == 0 and not stopping:
+                    observation("periodic evaluation", lambda: evaluate_trainer(trainer, output, deploy))
+                if config.run.auto_plot and (historical or stopping):
+                    from .plotting import plot_run
+                    observation("plots", lambda: plot_run(output))
+                print(f"update={state['update']} loss={row['loss']:.5g} elapsed={state['elapsed']:.1f}s", flush=True)
+        finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
+    return 130 if stopping else 0
+
+
+def observation(name, operation):
+    try:
+        operation()
+    except Exception as error:
+        warnings.warn(f"{name} failed: {error}", RuntimeWarning)
+
+
+def evaluate_trainer(trainer, output, policy):
+    from .evaluation import match
+
+    reports = {}
+    for name in trainer.adapter.bots:
+        result = match(trainer.adapter, policy, f"bot:{name}", pairs=trainer.config.run.eval_pairs, seed=0xE10)
+        reports[name] = vars(result) | {"score": result.score}
+    write_json(output / "evaluation" / f"update-{policy['update']:08d}.json", reports)

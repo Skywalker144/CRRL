@@ -1,0 +1,103 @@
+{
+  "champion": "zed",
+  "patch": "26.23",
+  "client_version": "16.23",
+  "level": 6,
+  "ranks": {
+    "q": 3,
+    "w": 1,
+    "e": 1,
+    "r": 1
+  },
+  "arena": {
+    "radius": 1000,
+    "spawn_min": 650,
+    "spawn_max": 950,
+    "hz": 30,
+    "decision_ticks": 2,
+    "delay_ticks": 6,
+    "limit": 60,
+    "tail_seconds": 15
+  },
+  "stats": {
+    "hp": 654,
+    "hp_growth": 99,
+    "hp5": 7,
+    "hp5_growth": 0.65,
+    "ad": 63,
+    "armor": 32,
+    "armor_growth": 4.7,
+    "mr": 29,
+    "mr_growth": 2.05,
+    "attack_speed": 0.651,
+    "speed": 345,
+    "attack_range": 125,
+    "ad_growth": 3.4,
+    "attack_speed_ratio": 0.651,
+    "attack_speed_growth": 0.033,
+    "windup": 0.1976,
+    "radius": 65,
+    "pathing_radius": 35.0,
+    "select_radius": 100.0,
+    "attack_leash": 300,
+    "missile_speed": 0,
+    "followup_range": 0
+  },
+  "resource": {
+    "type": "energy",
+    "max": 200.0,
+    "regen": 10
+  },
+  "passive": {
+    "cooldown": 10,
+    "damage": 0.05
+  },
+  "q": {
+    "cooldown": 6,
+    "cast": 0.25,
+    "cost": 65,
+    "range": 925,
+    "radius": 50,
+    "speed": 1700,
+    "damage": 160,
+    "bonus_ad": 1
+  },
+  "w": {
+    "cooldown": 20,
+    "cost": 40,
+    "range": 650,
+    "duration": 5.25,
+    "speed": 2500
+  },
+  "e": {
+    "cooldown": 5,
+    "cost": 40,
+    "range": 315,
+    "radius": 315,
+    "damage": 70,
+    "inner_radius": 290,
+    "bonus_ad": 0.7,
+    "fraction": 0.2,
+    "duration": 1.5
+  },
+  "r": {
+    "cooldown": 120,
+    "cast": 0.95,
+    "range": 625,
+    "duration": 7.5,
+    "fraction": 0.25,
+    "delay": 0.5
+  },
+  "flash": {
+    "cooldown": 300,
+    "max": 400
+  },
+  "reference": {
+    "data_dragon": "https://ddragon.leagueoflegends.com/cdn/16.23.1/data/en_US/champion/Zed.json",
+    "client_record": "https://raw.communitydragon.org/16.23/game/data/characters/zed/zed.bin.json",
+    "arena_adaptations": [
+      "Shadows use bounded arena placement, and one energy refund is awarded for multiple origins hitting per cast.",
+      "Death Mark stores damage before mitigation and applies physical mitigation to the detonation."
+    ]
+  }
+}

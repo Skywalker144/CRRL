@@ -1,0 +1,33 @@
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+**/build/
+**/dist/
+
+# Local config overrides & staging dirs
+*.cfg.local
+.new_version.*/
+
+# Experiment data, runs, checkpoints & logs
+**/data/
+**/runs/
+**/tmp/
+*.pt
+*.pth
+*.ckpt
+*.tmp
+hs_err_pid*.log
+
+# Local Web assets downloaded on demand
+**/web/local_assets/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,588 @@
+{
+  "content_sha": "062a11e0500c03cc041f123413b1ef1846b539a4",
+  "sha256": {
+    "spells_characters": "f296b7393bbc3a9d79eb2c64eef0b7c0ca48a38a9b2a47c90e761212d162595d",
+    "spells_buildings": "c9d91dac2ea798d4ba884f0d70231a0424cbebeb9639624ec6082c26b1e1ad95",
+    "spells_other": "a455d3a1f0faa1d9ace222de290a07cfbe9468dece5a164f4e3e41c61cb8965b",
+    "spells_hero_form": "1b3dba3406ff3bc3352b0368e693f9170395dd5b0c29f58d63d9e9c786e85a53",
+    "spells_evolved": "384b27a036f47e0d173d46f839833e759c91fa2b4592a92975c03e5f3d57929a",
+    "support_cards": "3192351949a124b04c3104259ac8acf365e18a095114110e899870084cbae381"
+  },
+  "cards": [
+    {
+      "group": "A",
+      "name": "Knight",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Archer",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Goblins",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Giant",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Pekka",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Minions",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Balloon",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Witch",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Barbarians",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Golem",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Skeletons",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Valkyrie",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "SkeletonArmy",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Bomber",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Musketeer",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "BabyDragon",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Prince",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Wizard",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "MiniPekka",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "SpearGoblins",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "GiantSkeleton",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "HogRider",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "MinionHorde",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "IceWizard",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "RoyalGiant",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "SkeletonWarriors",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Princess",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "DarkPrince",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "ThreeMusketeers",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "LavaHound",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "IceSpirits",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "FireSpirits",
+      "family": "Troop"
+    },
+    {
+      "group": "B",
+      "name": "Miner",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "ZapMachine",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Bowler",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "RageBarbarian",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "BattleRam",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "InfernoDragon",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "IceGolemite",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "MegaMinion",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "BlowdartGoblin",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "GoblinGang",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "ElectroWizard",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "AngryBarbarians",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Hunter",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "AxeMan",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Assassin",
+      "family": "Troop"
+    },
+    {
+      "group": "B",
+      "name": "RoyalRecruits",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "DarkWitch",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Bats",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Ghost",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "RamRider",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "MiniSparkys",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Rascals",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "MovingCannon",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "MegaKnight",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "SkeletonBalloon",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "DartBarrell",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Wallbreakers",
+      "family": "Troop"
+    },
+    {
+      "group": "B",
+      "name": "RoyalHogs",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "GoblinGiant",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Fisherman",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "EliteArcher",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "ElectroDragon",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Firecracker",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "ElixirGolem",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "BattleHealer",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "SkeletonDragons",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "WitchMother",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "ElectroSpirit",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "ElectroGiant",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Phoenix",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "GoblinDemolisher",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "GoblinMachine",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "SuspiciousBush",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "GiantBuffer",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Berserker",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Ronin",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "MinionGiant",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Cannon",
+      "family": "Building"
+    },
+    {
+      "group": "A",
+      "name": "GoblinHut",
+      "family": "Building"
+    },
+    {
+      "group": "A",
+      "name": "Mortar",
+      "family": "Building"
+    },
+    {
+      "group": "A",
+      "name": "InfernoTower",
+      "family": "Building"
+    },
+    {
+      "group": "A",
+      "name": "BombTower",
+      "family": "Building"
+    },
+    {
+      "group": "A",
+      "name": "BarbarianHut",
+      "family": "Building"
+    },
+    {
+      "group": "A",
+      "name": "Tesla",
+      "family": "Building"
+    },
+    {
+      "group": "B",
+      "name": "Elixir Collector",
+      "family": "Building"
+    },
+    {
+      "group": "A",
+      "name": "Xbow",
+      "family": "Building"
+    },
+    {
+      "group": "A",
+      "name": "Tombstone",
+      "family": "Building"
+    },
+    {
+      "group": "A",
+      "name": "FirespiritHut",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "GoblinCage",
+      "family": "Building"
+    },
+    {
+      "group": "B",
+      "name": "GoblinDrill",
+      "family": "Building"
+    },
+    {
+      "group": "A",
+      "name": "Fireball",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Arrows",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Rage",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Rocket",
+      "family": "Spell"
+    },
+    {
+      "group": "B",
+      "name": "GoblinBarrel",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Freeze",
+      "family": "Spell"
+    },
+    {
+      "group": "B",
+      "name": "Mirror",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Lightning",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Zap",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Poison",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Graveyard",
+      "family": "Spell"
+    },
+    {
+      "group": "B",
+      "name": "Log",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Tornado",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Clone",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Earthquake",
+      "family": "Spell"
+    },
+    {
+      "group": "B",
+      "name": "BarbLog",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "Heal",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Snowball",
+      "family": "Spell"
+    },
+    {
+      "group": "B",
+      "name": "RoyalDelivery",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "DarkMagic",
+      "family": "Spell"
+    },
+    {
+      "group": "A",
+      "name": "GoblinCurse",
+      "family": "Spell"
+    },
+    {
+      "group": "B",
+      "name": "MergeMaiden",
+      "family": "Troop"
+    },
+    {
+      "group": "A",
+      "name": "Vines",
+      "family": "Spell"
+    }
+  ]
+}

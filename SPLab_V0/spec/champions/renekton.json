@@ -1,0 +1,96 @@
+{
+  "champion": "renekton",
+  "patch": "26.23",
+  "client_version": "16.23",
+  "level": 6,
+  "ranks": {
+    "q": 3,
+    "w": 1,
+    "e": 1,
+    "r": 1
+  },
+  "arena": {
+    "radius": 1000,
+    "spawn_min": 650,
+    "spawn_max": 950,
+    "hz": 30,
+    "decision_ticks": 2,
+    "delay_ticks": 6,
+    "limit": 60,
+    "tail_seconds": 15
+  },
+  "stats": {
+    "hp": 660.0,
+    "hp_growth": 111.0,
+    "hp5": 8.0,
+    "hp5_growth": 0.75,
+    "ad": 69.0,
+    "ad_growth": 4.15,
+    "armor": 35.0,
+    "armor_growth": 5.2,
+    "mr": 28.0,
+    "mr_growth": 2.05,
+    "attack_speed": 0.665,
+    "attack_speed_ratio": 0.665,
+    "attack_speed_growth": 0.0275,
+    "windup": 0.177305,
+    "speed": 345.0,
+    "attack_range": 125.0,
+    "radius": 80.0,
+    "pathing_radius": 50.0,
+    "select_radius": 125.0,
+    "attack_leash": 300,
+    "missile_speed": 0,
+    "followup_range": 0
+  },
+  "resource": {
+    "type": "fury",
+    "max": 100,
+    "regen": 4
+  },
+  "passive": {},
+  "q": {
+    "cooldown": 7,
+    "cast": 0.12,
+    "range": 400,
+    "damage": 120,
+    "ad": 0,
+    "fraction": 0.23333333333333334,
+    "range_multiplier": 1.2,
+    "bonus_ad": 1,
+    "empowered_damage": 180,
+    "empowered_ad": 1.4
+  },
+  "w": {
+    "cooldown": 16,
+    "cast": 0.2,
+    "range": 50,
+    "damage": 10,
+    "ad": 1.5,
+    "duration": 0.75
+  },
+  "e": {
+    "cooldown": 16,
+    "range": 450,
+    "speed": 1095,
+    "damage": 40,
+    "ad": 0,
+    "duration": 4,
+    "bonus_ad": 0.9,
+    "empowered_damage": 70,
+    "empowered_ad": 1.35
+  },
+  "r": {
+    "cooldown": 120,
+    "cast": 0.25,
+    "range": 325,
+    "duration": 15,
+    "damage": 60,
+    "radius": 375,
+    "size": 1.2
+  },
+  "flash": {
+    "cooldown": 300,
+    "max": 400
+  }
+}
