@@ -5,10 +5,29 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from ...core.action_space import masked_logs
 
 AUX_HORIZONS = (20, 60, 120)
+
+
+class CommandCritic(nn.Module):
+    """Training-only readout over BattleNet tokens and the referee's private deal."""
+
+    def __init__(self, vocab, width):
+        super().__init__()
+        self.cards = nn.Embedding(vocab + 1, 16, padding_idx=0)
+        # Four hand slots and four ordered queue positions for each seat.
+        self.private = nn.Linear(16 * 16 + 4 + 8, width)
+        self.readout = nn.Sequential(nn.Linear(2 * width, width), nn.GELU(), nn.Linear(width, 1))
+        nn.init.zeros_(self.readout[-1].weight)
+        nn.init.zeros_(self.readout[-1].bias)
+
+    def forward(self, tokens, obs):
+        cards = self.cards(obs["deal"].long()).flatten(1)
+        context = self.private(torch.cat((cards, obs["resources"], obs["field"]), -1))
+        return self.readout(torch.cat((tokens.detach(), context[:, None].expand_as(tokens)), -1)).squeeze(-1).float()
 
 
 class Block(nn.Module):
@@ -51,6 +70,9 @@ class SpatialBlock(nn.Sequential):
 
 
 class BattleNet(nn.Module):
+    def _initial_slot_floor(self):
+        return 0.01 if self.game_prior else 0.0
+
     def __init__(self, vocab, scalars, width, layers, heads, static_dim, *,
                  game_prior=False, auxiliary=True):
         super().__init__()
@@ -60,7 +82,7 @@ class BattleNet(nn.Module):
         self.game_prior = game_prior
         self.auxiliary = auxiliary
         self.wait_reference = 0.93 if game_prior else None
-        self.slot_floor = 0.01 if game_prior else 0.0
+        self.register_buffer("slot_floor", torch.tensor(self._initial_slot_floor(), dtype=torch.float32))
         emb = 24 + static_dim
         self.register_buffer("card_static", torch.zeros(vocab + 1, static_dim))
         self.register_buffer("entity_static", torch.zeros(vocab + 1, static_dim))
@@ -138,6 +160,13 @@ class BattleNet(nn.Module):
         )
         self.register_buffer("bits", torch.arange(8))
 
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        # Releases predating the schedule used a fixed Python scalar.
+        key = prefix + "slot_floor"
+        if key not in state_dict:
+            state_dict[key] = self.slot_floor.new_full((), self._initial_slot_floor())
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
     def embed(self, ids, entity=False):
         features = self.entity_static if entity else self.card_static
         return torch.cat((self.word(ids), features[ids]), -1)
@@ -214,7 +243,7 @@ class BattleNet(nn.Module):
             (self.embed(e[..., 0].long(), entity=True), continuous, *extras, flags.float()), -1
         )
 
-    def forward(self, z, with_aux=False, with_shape=False):
+    def forward(self, z, with_aux=False, with_shape=False, with_command_features=False):
         e = z["ent"].float()
         b = len(e)
         valid = e[:, :, 0] > 0
@@ -260,8 +289,14 @@ class BattleNet(nn.Module):
         entity_tokens = self.unit_token(obs.gather(1, ids[..., None].expand(-1, -1, obs.shape[-1])))
         tokens = torch.cat((entity_tokens, context), 1)
         visible = torch.cat((valid.gather(1, ids), valid.new_ones(b, context.shape[1])), 1)[:, None, None, :]
+        # Recompute the attention blocks for large learner batches. These blocks have
+        # no stochastic layers or running buffers, so their recomputation consumes no RNG.
+        large_batch = tokens.is_cuda and torch.is_grad_enabled() and tokens.numel() >= 2**24
         for block in self.blocks[:-1]:
-            tokens = block(tokens, visible)
+            if large_batch:
+                tokens = checkpoint(block, tokens, visible, use_reentrant=False, preserve_rng_state=False)
+            else:
+                tokens = block(tokens, visible)
         entities, tokens = self.blocks[-1](tokens).split((48, context.shape[1]), dim=1)
         keys = self.spatial_keys(local, tokens, entities, cell.gather(1, ids), valid.gather(1, ids))
         slots, meta = tokens[:, -6:-2], tokens[:, -1]
@@ -301,4 +336,6 @@ class BattleNet(nn.Module):
             ))
         if with_shape:
             outputs = (*outputs, self.shape_value(meta).squeeze(1).float())
+        if with_command_features:
+            outputs = (*outputs, torch.cat((meta[:, None], slots), 1))
         return outputs
