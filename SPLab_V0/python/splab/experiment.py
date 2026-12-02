@@ -5,6 +5,7 @@ from pathlib import Path
 import os
 import re
 import signal
+import shlex
 import subprocess
 import sys
 import time
@@ -22,6 +23,31 @@ SCHEMA = {
 }
 
 
+CUDA_SLOT = r"(?:[0-9]+|(?:GPU|MIG)-[A-Za-z0-9-]+)"
+SLOT = re.compile(rf"(?:ssh://(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*):)?(?P<gpu>{CUDA_SLOT})")
+
+
+def arm_launch(slot, args, work_dir):
+    command = [sys.executable, "-m", "splab", *args]
+    env = os.environ.copy()
+    if slot is None:
+        return command, env, None
+    match = SLOT.fullmatch(slot)
+    if match is None:
+        raise ValueError(f"Invalid GPU slot {slot!r}")
+    host, gpu = match.groups()
+    if host is None:
+        env["CUDA_VISIBLE_DEVICES"] = gpu
+        return command, env, None
+    # Both hosts see the same profiles, weights and leased run directory.
+    # A remote PTY delivers Ctrl-C to the training process for graceful commits.
+    args = ["env", f"CUDA_VISIBLE_DEVICES={gpu}", "bash", "scripts/run.sh", *args]
+    manifest = shlex.quote(str(Path(work_dir) / "plan.json"))
+    check = f"test -r {manifest} || {{ echo 'Mount the coordinator experiment directory on this host' >&2; exit 1; }}"
+    remote = f"{check}; cd {shlex.quote(str(ROOT))} && exec {shlex.join(args)}"
+    return ["ssh", "-tt", "-o", "BatchMode=yes", "-e", "none", "--", host, remote], env, subprocess.PIPE
+
+
 def experiment_plan(profile, work_dir=None):
     path = profile_path(profile, "exp.cfg")
     sections, origins = read_sections(path, SCHEMA)
@@ -32,8 +58,8 @@ def experiment_plan(profile, work_dir=None):
         raise ValueError("Experiment requires updates or max_hours")
     gpus = opts.get("gpus")
     if gpus is not None and (not gpus or len(set(gpus)) != len(gpus) or
-                             any(not re.fullmatch(r"(?:[0-9]+|(?:GPU|MIG)-[\w-]+)", slot) for slot in gpus)):
-        raise ValueError("gpus must list distinct CUDA indices or UUIDs")
+                             any(not SLOT.fullmatch(slot) for slot in gpus)):
+        raise ValueError("gpus must list distinct CUDA indices, UUIDs or ssh://host:gpu slots")
     output = Path(work_dir).resolve() if work_dir else default_output(path, "exp.cfg")
     selected = sections["arms"]
     if not selected:
@@ -68,8 +94,8 @@ def experiment_plan(profile, work_dir=None):
         eval_path = (origins["evaluation", "config"].parent / evaluations["config"]).resolve()
         evaluation = load_evaluation(eval_path)
         environments = [arm["config"]["environment"] for arm in arms]
-        match_fields = ("game", "champions", "deck", "pool", "limit")
-        if len({tuple(str(env[key]) for key in match_fields) for env in environments}) != 1:
+        match_fields = ("game", "champions", "deck", "pool", "limit", "enable_bushes", "start_level", "enable_shop")
+        if len({tuple(str(env.get(key)) for key in match_fields) for env in environments}) != 1:
             raise ValueError("Automatic Elo needs compatible game and rules across all arms")
     return dict(profile=str(path), work_dir=str(output), arms=arms, slots=list(gpus or (None,)),
                 updates=updates, max_hours=hours, shared_init=shared,
@@ -141,6 +167,8 @@ def run_experiment(plan):
                     if code is None:
                         continue
                     log.close()
+                    if process.stdin:
+                        process.stdin.close()
                     del running[slot]
                     success = code == 0 and arm_state(arm, plan)
                     status[arm["name"]].update(status="complete" if success else "failed", returncode=code)
@@ -153,7 +181,7 @@ def run_experiment(plan):
                     if slot in running:
                         continue
                     arm = queue.pop(0)
-                    command = [sys.executable, "-m", "splab", "run", "--config", arm["profile"],
+                    command = ["run", "--config", arm["profile"],
                                "--run-dir", arm["run_dir"], "--resume"]
                     for key in ("updates", "max_hours"):
                         if plan[key] is not None:
@@ -164,15 +192,13 @@ def run_experiment(plan):
                         command += ["--time-only"]
                     if plan["max_hours"] is None:
                         command += ["--updates-only"]
-                    env = os.environ.copy()
-                    if gpu is not None:
-                        env["CUDA_VISIBLE_DEVICES"] = gpu
+                    command, env, stdin = arm_launch(gpu, command, output)
                     logfile = output / "logs" / (arm["name"] + ".log")
                     logfile.parent.mkdir(exist_ok=True)
                     log = logfile.open("a")
                     try:
-                        process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                                   start_new_session=True, pass_fds=(fd,))
+                        process = subprocess.Popen(command, cwd=ROOT, env=env, stdin=stdin, stdout=log,
+                                                   stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(fd,))
                     except BaseException:
                         log.close()
                         raise
@@ -184,8 +210,12 @@ def run_experiment(plan):
         finally:
             for _, process, _ in running.values():
                 try:
-                    os.killpg(process.pid, signal.SIGINT)
-                except ProcessLookupError:
+                    if process.stdin:
+                        process.stdin.write(b"\x03")
+                        process.stdin.close()
+                    else:
+                        os.killpg(process.pid, signal.SIGINT)
+                except (BrokenPipeError, ProcessLookupError):
                     pass
             for arm, process, log in running.values():
                 code = process.wait()
@@ -198,7 +228,7 @@ def run_experiment(plan):
         if not stopping and plan["evaluation"]:
             from .autoelo import run_autoelo
             env = os.environ.get("CUDA_VISIBLE_DEVICES")
-            slot = plan["slots"][0]
+            slot = next((s for s in plan["slots"] if s and not s.startswith("ssh://")), None)
             try:
                 if slot is not None:
                     os.environ["CUDA_VISIBLE_DEVICES"] = slot
