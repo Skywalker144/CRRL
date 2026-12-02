@@ -12,7 +12,7 @@ from .config import CHAMPIONS, Config, FILES, PARTS
 GROUPS = {
     "environment": ("arena", "sampling"),
     "network": ("encoder", "policy", "critic"),
-    "selfplay": ("surrogate", "magnet", "exploration", "prior", "league", "p2sro"),
+    "selfplay": ("surrogate", "magnet", "exploration", "prior", "league", "p2sro", "search"),
     "train": ("training", "optimizer", "learning_rate", "precision", "loss", "rollout"),
     "run": ("budget", "checkpoints", "evaluation", "logging"),
 }
