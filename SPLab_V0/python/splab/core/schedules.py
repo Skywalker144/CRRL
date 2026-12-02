@@ -19,13 +19,25 @@ def scale(mode: str, update: int, decay: int, *, hold: int = 0, floor: float = 0
 
 @dataclass
 class KLAdaptiveLR:
-    target: float
+    target: float = 0.0
     factor: float = 1.0
+    low: float = 0.0
+    high: float = 0.0
+    up: float = 1.03
+    down: float = 0.95
+    min_scale: float = 0.15
+    max_scale: float = 1.2
 
-    def observe(self, kl: float) -> None:
+    def observe(self, kl: float, *, allow_up: bool = True, early_stopped: bool = False) -> None:
+        if self.high > 0 or self.low > 0:
+            if early_stopped or (self.high > 0 and kl > self.high):
+                self.factor = max(self.min_scale, self.factor * self.down)
+            elif allow_up and self.low > 0 and kl < self.low:
+                self.factor = min(self.max_scale, self.factor * self.up)
+            return
         if not self.target:
             return
-        if kl > 1.5 * self.target:
+        if early_stopped or kl > 1.5 * self.target:
             self.factor = max(0.05, self.factor / 1.5)
-        elif kl < self.target / 1.5:
+        elif allow_up and kl < self.target / 1.5:
             self.factor = min(2.0, self.factor * 1.5)
