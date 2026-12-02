@@ -2,6 +2,27 @@
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
+
+from .action_space import ActionTree, chosen
+
+
+def counterfactual_regret(tree: ActionTree, q: Tensor, beta: float) -> Tensor:
+    """Positive all-command regret on [learner decisions, commands]."""
+    logs = tree.cmd.masked_fill(~tree.legal, 0)
+    with torch.no_grad():
+        advantage = q - (tree.cmd.exp() * q).sum(-1, keepdim=True)
+        centered = logs - logs.sum(-1, keepdim=True) / tree.legal.sum(-1, keepdim=True)
+        regret = advantage.clamp_min(0).masked_fill(~tree.legal | (centered >= beta), 0)
+    return -(regret * logs).sum(-1).mean()
+
+
+def command_value_loss(q: Tensor, legal: Tensor, command: Tensor, target: Tensor, value: Tensor) -> Tensor:
+    """Fit the observed command and shrink unsupported alternatives toward the state value."""
+    observed = F.smooth_l1_loss(chosen(q, command), target.detach(), beta=0.1)
+    other = legal.scatter(-1, command[:, None], False)
+    anchoring = ((q - value.detach()[:, None]).square() * other).sum(-1) / other.sum(-1).clamp_min(1)
+    return observed + 0.05 * anchoring.mean()
 
 
 def entropy_floor(entropy: tuple[Tensor, ...], alpha: float) -> Tensor:
