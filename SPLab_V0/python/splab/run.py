@@ -14,6 +14,20 @@ from .provenance import (append_metric, digest, lease, load, read_json, reconcil
                          snapshot_source, write_json)
 
 
+def limit_cuda_allocator(device, mib, *, dry_run=False):
+    """Set this process's allocator budget before creating any models or graphs."""
+    import torch
+    device = torch.device(device)
+    if mib <= 0 or device.type != "cuda":
+        raise ValueError("--allocator-limit-mib requires a positive MiB budget and a CUDA device")
+    if dry_run:
+        return
+    capacity = torch.cuda.get_device_properties(device).total_memory
+    if mib * 2**20 > capacity:
+        raise ValueError("--allocator-limit-mib exceeds device capacity")
+    torch.cuda.set_per_process_memory_fraction(mib * 2**20 / capacity, device.index)
+
+
 def launch_plan(profile, *, run_dir=None, updates=None, max_hours=None, device=None):
     config, configured_output = load_profile(profile)
     path = Path(run_dir).resolve() if run_dir else configured_output or default_output(profile)
@@ -40,18 +54,23 @@ def saved_state(output: Path, config: Config):
     return read_json(path)
 
 
-def publish(output, policy, *, historical):
+def publish(output, policy, *, historical, max_snapshots=None):
     update = policy["update"]
     path = output / "checkpoints" / f"update-{update:08d}.pt"
     if historical and not path.exists():
         save(path, policy)
     save(output / "latest.pt", policy)
     write_json(output / "publication.json", {"update": update})
+    if historical and max_snapshots is not None:
+        from .autoelo import checkpoints
+        snapshots = checkpoints(output)
+        for _, expired in snapshots[1:1 + max(0, len(snapshots) - max_snapshots)]:
+            expired.unlink()
 
 
 def run(config: Config, output: Path, updates: int | None, hours: float | None,
         *, weights: Path | None = None, resume: bool = False):
-    from .core.league import GenerationalLeague, OpponentPool
+    from .core.league import GenerationalLeague, MixedLeague, OpponentPool
     from .core.p2sro import P2SRORunner
     from .core.trainer import Trainer
 
@@ -96,12 +115,15 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
             else:
                 p2sro.reconcile()
             state = p2sro.state
-        elif mode == "league":
-            league = GenerationalLeague(trainer, output, config.run.eval_pairs)
+        elif mode in {"league", "mixed_league"}:
+            scheduler = MixedLeague if mode == "mixed_league" else GenerationalLeague
+            league = scheduler(trainer, output, config.run.eval_pairs)
             if state is None:
                 league.initialize(weights)
                 state = dict(league.state, elapsed=0.0, last_metric=None)
                 write_json(pointer, state)
+                if resume and mode == "mixed_league":
+                    league.reconcile_files()
             else:
                 league.restore(state.copy())
         else:
@@ -121,16 +143,45 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
         def deployment():
             if p2sro:
                 return p2sro.deployment()
+            if mode == "mixed_league":
+                return dict(load(output / league.state["players"]["main"]), update=state["update"])
             if league:
                 payload = load(output / league.state["active"]["main"])["policy"]
                 return dict(payload, update=state["update"])
             return trainer.policy()
 
+        publication_limit = config.run.max_snapshots
+        last_evaluation = None
+
+        def plots():
+            from .plotting import plot_run
+            plot_run(output)
+
+        def report(deploy):
+            nonlocal last_evaluation
+            update = deploy["update"]
+            due = config.run.eval_every and update and update % config.run.eval_every == 0
+            if due:
+                path = output / "evaluation" / f"update-{update:08d}.json"
+                if not path.exists():
+                    history = league.benchmarks() if mode == "mixed_league" else {}
+                    observation("periodic evaluation", lambda: evaluate_trainer(trainer, output, deploy, history))
+                if path.is_file():
+                    last_evaluation = path
+            if mode == "mixed_league":
+                league.progress(last_evaluation)
+
         reconcile_metrics(metrics_file, state["update"], state["last_metric"])
-        publish(output, deployment(), historical=state["update"] % config.run.snapshot_every == 0
-                or complete(state, updates, hours))
+        deploy = deployment()
+        historical = state["update"] % config.run.snapshot_every == 0 or complete(state, updates, hours)
+        publish(output, deploy, historical=historical, max_snapshots=publication_limit)
         if p2sro:
             p2sro.publish_population()
+        if resume and mode == "mixed_league":
+            last_evaluation = max((output / "evaluation").glob("update-*.json"), default=None)
+        observation("progress", lambda: report(deploy))
+        if resume and state["update"] and historical and config.run.auto_plot:
+            observation("plots", plots)
 
         stopping = False
 
@@ -150,12 +201,11 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
                 if p2sro:
                     row = p2sro.step(elapsed)
                 elif league:
-                    before = set(league.state["active"].values())
+                    before = league.files()
                     row = dict(league.step(), elapsed=elapsed())
                     state = dict(league.state, elapsed=row["elapsed"], last_metric=row)
                     write_json(pointer, state)
-                    for file in before - set(state["active"].values()):
-                        (output / file).unlink(missing_ok=True)
+                    league.cleanup(before)
                 else:
                     old_file = state["checkpoint"]
                     opponents = pool.active(trainer.rng)
@@ -174,16 +224,18 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
                 done = complete(state, updates, hours)
                 historical = state["update"] % config.run.snapshot_every == 0 or done
                 deploy = deployment()
-                publish(output, deploy, historical=historical)
+                publish(output, deploy, historical=historical, max_snapshots=publication_limit)
                 if p2sro:
                     observation("population report", p2sro.publish_population)
-                if config.run.eval_every and state["update"] % config.run.eval_every == 0 and not stopping:
-                    observation("periodic evaluation", lambda: evaluate_trainer(trainer, output, deploy))
+                if not stopping:
+                    observation("progress", lambda: report(deploy))
+                elif mode == "mixed_league":
+                    observation("progress", lambda: league.progress(last_evaluation))
                 if config.run.auto_plot and (historical or stopping):
-                    from .plotting import plot_run
-                    observation("plots", lambda: plot_run(output))
+                    observation("plots", plots)
                 print(f"update={state['update']} loss={row['loss']:.5g} elapsed={state['elapsed']:.1f}s", flush=True)
         finally:
+            trainer.close()
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
     return 130 if stopping else 0
@@ -196,11 +248,15 @@ def observation(name, operation):
         warnings.warn(f"{name} failed: {error}", RuntimeWarning)
 
 
-def evaluate_trainer(trainer, output, policy):
+def evaluate_trainer(trainer, output, policy, history):
     from .evaluation import match
 
     reports = {}
-    for name in trainer.adapter.bots:
-        result = match(trainer.adapter, policy, f"bot:{name}", pairs=trainer.config.run.eval_pairs, seed=0xE10)
+    opponents = {name: f"bot:{name}" for name in trainer.adapter.bots}
+    opponents.update({name: output / file for name, file in history.items()})
+    for name, opponent in opponents.items():
+        result = match(trainer.adapter, policy, opponent, pairs=trainer.config.run.eval_pairs, seed=0xE10)
         reports[name] = vars(result) | {"score": result.score}
+        if name in history:
+            reports[name]["checkpoint"] = history[name]
     write_json(output / "evaluation" / f"update-{policy['update']:08d}.json", reports)
