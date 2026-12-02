@@ -40,6 +40,11 @@ ACTION_FIELDS = ("legal_cmd", "uses_dir", "uses_dist")
 ENTITY_FIELDS = ("entity_feat", "entity_cats", "entity_mask")
 
 
+def global_fields(enable_bushes=False):
+    base = OBS_NAMES["global_feat"]
+    return base + tuple(_arena.VISION_FIELDS) if enable_bushes else base
+
+
 def select_obs(obs, index):
     return {key: value[index] for key, value in obs.items()}
 
