@@ -132,6 +132,10 @@ def snapshot_source(output: Path, root: Path, device: str) -> None:
         import torch
         metadata["gpu"] = torch.cuda.get_device_name(device)
         metadata["cuda"] = torch.version.cuda
+        index = torch.device(device).index
+        fraction = torch.cuda.get_per_process_memory_fraction(index)
+        if fraction < 1:
+            metadata["allocator_limit_mib"] = round(fraction * torch.cuda.get_device_properties(index).total_memory / 2**20)
 
     def archive(stream):
         with tarfile.open(fileobj=stream, mode="w:gz") as tar:
