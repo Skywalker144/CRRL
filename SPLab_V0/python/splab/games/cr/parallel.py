@@ -25,6 +25,29 @@ def potential(arena):
     return 0.4 * np.column_stack((delta, -delta)).reshape(-1) + 0.25 * crowns, hp[..., 0], (princess <= 0).any(2)
 
 
+def critic_observation(arena):
+    other = arena.rows ^ 1
+    hand_queue = np.column_stack((arena.get("hand_card"), arena.get("queue"))) + 1
+    resources = np.column_stack((arena.get("elixir"), arena.get("elixir_reserved"))) / 100000
+    # True entity counts and HP by owner and lane, oriented like each actor's board.
+    entities = arena.training_entities
+    game, entity = np.nonzero(entities["entity.present"])
+    owner = entities["entity.side.true"][game, entity]
+    valid = (owner >= 0) & (owner < 2)
+    game, entity, owner = game[valid], entity[valid], owner[valid]
+    lane = entities["entity.x.true"][game, entity] >= 9000
+    hp = entities["entity.hp.true"][game, entity] / 10000
+    field = np.zeros((arena.b, 2, 2, 2), np.float32)
+    for side in (0, 1):
+        seat = 2 * game + side
+        index = seat, (owner != side).astype(int), (lane ^ (side == 0) ^ arena.flips[seat]).astype(int)
+        np.add.at(field[..., 0], index, 1 / 16)
+        np.add.at(field[..., 1], index, hp)
+    return dict(deal=np.column_stack((hand_queue, hand_queue[other])).astype(np.int16),
+                resources=np.column_stack((resources, resources[other])).astype(np.float32),
+                field=field.reshape(arena.b, -1))
+
+
 class ArenaSession:
     def __init__(self, adapter, games, seed, training):
         self.adapter = adapter
@@ -51,7 +74,9 @@ class ArenaSession:
     def observe(self, *, training=False):
         if training and self.target_collector:
             self.target_collector.record(self.arena)
-        return Observation(self.arena.observe(), {})
+        private = (critic_observation(self.arena)
+                   if training and self.training and self.adapter.config.selfplay.cf_regret_weight else {})
+        return Observation(self.arena.observe(), private)
 
     def step(self, actions):
         arena = self.arena
