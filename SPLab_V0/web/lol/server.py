@@ -84,12 +84,14 @@ class Catalogue:
             try:
                 token = self.cache_key(path)
                 if token in previous:
-                    champions = previous[token]
+                    champions, bushes = previous[token]
                 else:
                     state = self.read_state(path)
                     champions = self.model_champions(state)
-                metadata[token] = champions
-                opponents.append(dict(id=key, name=key, kind="checkpoint", champions=champions))
+                    bushes = state["config"]["environment"].get("enable_bushes", False)
+                metadata[token] = champions, bushes
+                opponents.append(dict(id=key, name=key, kind="checkpoint", champions=champions,
+                                      player_champions=champions if bushes else CHAMPIONS))
             except (ValueError, TypeError, KeyError, RuntimeError, OSError, EOFError, UnpicklingError):
                 continue
         self.metadata = metadata
@@ -214,7 +216,23 @@ class Match:
         self.frames.append(frame)
         return frame
 
+    @staticmethod
+    def live_frame(frame):
+        if "bushes" not in frame:
+            return frame
+        # Independent full snapshots remain available to post-game replay.
+        own, enemy = frame["players"]
+        live = {**frame, "delayed": frame["delayed"][:1], "policy": None}
+        if not enemy["visible"]:
+            own = {k: v for k, v in own.items() if k not in ("aa_range", "aa_swing")}
+            hidden = dict(champion=enemy["champion"], visible=False)
+            live.update(players=[own, hidden], events=[], tethers=[], zones=[], objects=[],
+                        missiles=[m for m in frame["missiles"] if m["seat"] == 0])
+        return live
+
     def recording(self):
+        if "bushes" in self.frames[-1] and not self.frames[-1]["done"]:
+            raise ValueError("迷雾对局结束后可保存完整回放")
         return dict(version=1, mode="human", patch=self.spec.get("patch"), hz=self.spec["arena"]["hz"],
                     seed=self.seed, participants=["玩家", self.label],
                     champions=[player["champion"] for player in self.frames[0]["players"]], frames=list(self.frames))
@@ -308,7 +326,7 @@ def create_app(root, device, spec_path=SPEC, assets=LOCAL_ASSETS):
                 now = time.monotonic()
                 interval = 1/(match.spec["arena"]["hz"]*match.speed)
                 deadline = max(deadline+interval, now-interval)
-                await ws.send_json({"type": "frame", "frame": frame})
+                await ws.send_json({"type": "frame", "frame": match.live_frame(frame)})
                 continue
             if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
                 break
@@ -329,7 +347,7 @@ def create_app(root, device, spec_path=SPEC, assets=LOCAL_ASSETS):
                     match = Match(spec, model, catalog.device, seed, temperature, speed, bf16, key)
                     arena = match.spec["arena"]
                     deadline = time.monotonic() + 1/(speed*arena["hz"])
-                    await ws.send_json({"type": "start", "frame": match.frames[0], "seed": seed,
+                    await ws.send_json({"type": "start", "frame": match.live_frame(match.frames[0]), "seed": seed,
                                         "delay_ms": round(1000*arena["delay_ticks"]/arena["hz"])})
                 elif mode == "input" and live:
                     match.queue_input(data)
