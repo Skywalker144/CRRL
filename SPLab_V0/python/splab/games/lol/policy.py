@@ -9,7 +9,7 @@ from torch.nn.utils.rnn import PackedSequence
 from torch.utils.checkpoint import checkpoint
 
 from ...core.action_space import ActionTree, Head, chosen, masked_logs, row as command_row
-from .arena import CHAMPIONS, Cmd, FIELDS, NUM_CMDS, NUM_DIRS, NUM_DISTS, NUM_ENTITY_KINDS, OBS_NAMES
+from .arena import CHAMPIONS, Cmd, FIELDS, NUM_CMDS, NUM_DIRS, NUM_DISTS, NUM_ENTITY_KINDS, OBS_NAMES, global_fields
 
 FIGHTER_CARDINALITIES = (len(CHAMPIONS), 4, NUM_CMDS, 3, 2, 4, 5, 2)
 ENTITY_CARDINALITIES = (4, NUM_ENTITY_KINDS, 2)
@@ -50,7 +50,7 @@ class EntityBlock(nn.Module):
 
 
 class ObservationEncoder(nn.Module):
-    def __init__(self, width, entity_dim, privileged=False):
+    def __init__(self, width, entity_dim, privileged=False, bushes=False):
         super().__init__()
         if entity_dim < 4 or entity_dim % 4:
             raise ValueError("entity_dim must be a positive multiple of four")
@@ -62,7 +62,7 @@ class ObservationEncoder(nn.Module):
         self.last_cmd = nn.Embedding(NUM_CMDS, 8)
         self.entity_embeddings = nn.ModuleList(nn.Embedding(n, d) for n, d in zip(ENTITY_CARDINALITIES, (4, 12, 4)))
         f_dim = 16 + 4 * len(FIGHTER_CARDINALITIES)
-        g_dim = len(OBS_NAMES["global_feat"]) + (len(OBS_NAMES["privileged_feat"]) if privileged else 0)
+        g_dim = len(global_fields(bushes)) + (len(OBS_NAMES["privileged_feat"]) if privileged else 0)
         self.global_token = nn.Linear(g_dim + 8, entity_dim)
         self.fighter_token = nn.Linear(len(OBS_NAMES["fighter_feat"]) + f_dim, entity_dim)
         self.entity_token = nn.Linear(len(OBS_NAMES["entity_feat"]) + 20, entity_dim)
@@ -128,16 +128,21 @@ class ResidualLSTM(nn.Module):
             states.append(torch.cat(state, dim=0))
         return self.film(x, condition), torch.stack(states, dim=1).float()
 
-    def rehydrate(self, packed):
+    def rehydrate(self, packed, hidden=None):
         states = []
-        for layer, norm in zip(self.layers, self.norms):
-            y, state = layer(packed)
+        for i, (layer, norm) in enumerate(zip(self.layers, self.norms)):
+            if hidden is None:
+                y, state = layer(packed)
+            else:
+                h_i = (hidden[0, i:i+1].to(packed.data.dtype).contiguous(),
+                       hidden[1, i:i+1].to(packed.data.dtype).contiguous())
+                y, state = layer(packed, h_i)
             states.append(torch.cat(state, dim=0))
             packed = PackedSequence(norm(packed.data + y.data), *packed[1:])
         return torch.stack(states, dim=1).float()
 
 
-def _rehydrate(encoder, recurrent, obs, lengths):
+def _rehydrate(encoder, recurrent, obs, lengths, hidden=None):
     # Build the row-major packed order from CPU lengths. Padding may contain
     # stale category IDs, so only live episode rows reach the embedding tables.
     lengths, order = lengths.sort(descending=True)
@@ -148,7 +153,7 @@ def _rehydrate(encoder, recurrent, obs, lengths):
     encoded = torch.cat([encoder({k: v[t, s] for k, v in obs.items()})[0]
                          for t, s in zip(times.split(4096), seats.split(4096))])
     packed = PackedSequence(encoded, live.sum(1), order.to(device), order.argsort().to(device))
-    return recurrent.rehydrate(packed)
+    return recurrent.rehydrate(packed, hidden)
 
 
 class ActionLogits(NamedTuple):
@@ -200,9 +205,9 @@ class ActionHead(nn.Module):
 
 
 class Policy(nn.Module):
-    def __init__(self, width=256, layers=2, auxiliary=True, aim_bias=1.1, entity_dim=128):
+    def __init__(self, width=256, layers=2, auxiliary=True, aim_bias=1.1, entity_dim=128, *, bushes=False):
         super().__init__()
-        self.encoder = ObservationEncoder(width, entity_dim)
+        self.encoder = ObservationEncoder(width, entity_dim, bushes=bushes)
         self.recurrent = ResidualLSTM(width, layers, self.encoder.condition_dim)
         self.action_film = FiLM(self.encoder.condition_dim, width)
         self.actor = ActionHead(width, aim_bias)
@@ -212,8 +217,8 @@ class Policy(nn.Module):
     def initial(self, batch, device):
         return self.recurrent.initial(batch, device)
 
-    def rehydrate(self, obs, lengths):
-        return _rehydrate(self.encoder, self.recurrent, obs, lengths)
+    def rehydrate(self, obs, lengths, hidden=None):
+        return _rehydrate(self.encoder, self.recurrent, obs, lengths, hidden)
 
     def forward(self, obs, h, *, auxiliary=True):
         encoded, condition = self.encoder(obs)
@@ -255,22 +260,32 @@ class Policy(nn.Module):
 
 
 class PrivilegedCritic(nn.Module):
-    def __init__(self, width=256, layers=2, entity_dim=128):
+    def __init__(self, width=256, layers=2, entity_dim=128, *, command_values=False, bushes=False):
         super().__init__()
-        self.encoder = ObservationEncoder(width, entity_dim, privileged=True)
+        self.encoder = ObservationEncoder(width, entity_dim, privileged=True, bushes=bushes)
         self.recurrent = ResidualLSTM(width, layers, self.encoder.condition_dim)
         self.value = nn.Sequential(nn.Linear(width, width), nn.GELU(approximate="tanh"), nn.Linear(width, 1))
+        self.command_value = nn.Linear(width, NUM_CMDS) if command_values else None
+        if self.command_value is not None:
+            nn.init.zeros_(self.command_value.weight)
+            nn.init.zeros_(self.command_value.bias)
 
     def initial(self, batch, device):
         return self.recurrent.initial(batch, device)
 
-    def rehydrate(self, privileged, lengths):
-        return _rehydrate(self.encoder, self.recurrent, privileged, lengths)
+    def rehydrate(self, privileged, lengths, hidden=None):
+        return _rehydrate(self.encoder, self.recurrent, privileged, lengths, hidden)
 
-    def forward(self, privileged, hidden):
+    def evaluate(self, privileged, hidden, *, with_q):
         encoded, condition = self.encoder(privileged)
         features, hidden = self.recurrent(encoded, condition, hidden)
-        return self.value(features).squeeze(-1).float(), hidden
+        value = self.value(features).squeeze(-1).float()
+        q = self.command_value(features).float() if with_q and self.command_value is not None else None
+        return value, hidden, q
+
+    def forward(self, privileged, hidden):
+        value, hidden, _ = self.evaluate(privileged, hidden, with_q=False)
+        return value, hidden
 
 
 def logs(logits, legal):
