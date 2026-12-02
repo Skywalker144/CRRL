@@ -14,11 +14,21 @@ from .action_space import ActionTree, chain_kl, mixture_kl
 from .schedules import scale
 
 
+def frozen_copy(model):
+    reference = deepcopy(model).eval().requires_grad_(False)
+    # deepcopy clones each recurrent parameter separately, losing cuDNN's shared storage.
+    for layer in reference.modules():
+        if isinstance(layer, nn.LSTM):
+            layer.flatten_parameters()
+    return reference
+
+
 class Magnet:
-    def __init__(self, config: SelfPlay, folder: Path, make_model: Callable):
+    def __init__(self, config: SelfPlay, folder: Path, make_model: Callable, *, defer_cleanup=False):
         self.config = config
         self.folder = folder
         self.make_model = make_model
+        self.defer_cleanup = defer_cleanup
         self.anchor = None
         self.age = None
         self.history: dict[int, str] = {}
@@ -28,7 +38,8 @@ class Magnet:
         for stale in [key for key in self.history if key < min_key]:
             file = self.history.pop(stale)
             self.cache.pop(stale, None)
-            (self.folder / file).unlink(missing_ok=True)
+            if not self.defer_cleanup:
+                (self.folder / file).unlink(missing_ok=True)
 
     def begin(self, model: nn.Module, update: int) -> tuple[nn.Module, ...]:
         cfg, mode = self.config, self.config.magnet_mode
@@ -66,7 +77,7 @@ class Magnet:
         if update < cfg.magnet_warmup or mode in {"none", "uniform"}:
             return ()
         if self.anchor is None:
-            self.anchor = deepcopy(model).eval().requires_grad_(False)
+            self.anchor = frozen_copy(model)
             self.age = update
         elif mode == "rnad" and update - self.age >= cfg.stage_updates:
             self.blend(model, cfg.rnad_alpha)
@@ -108,7 +119,8 @@ class Magnet:
                 raise RuntimeError(f"Missing magnet snapshot {file}")
 
 
-def loss(cfg: SelfPlay, current: ActionTree, references: tuple[ActionTree, ...], alpha: float) -> Tensor:
+def loss(cfg: SelfPlay, current: ActionTree, references: tuple[ActionTree, ...], alpha: float,
+         *, reverse_kl: tuple[Tensor, ...] | None = None) -> Tensor:
     mode = cfg.magnet_mode
     if not alpha or mode == "none" or mode == "rnad" and cfg.rnad_mode == "reward_transform":
         return current.cmd.new_zeros(())
@@ -122,6 +134,6 @@ def loss(cfg: SelfPlay, current: ActionTree, references: tuple[ActionTree, ...],
     elif mode.endswith("_fwd"):
         divergences = chain_kl(references[0], current)
     else:
-        divergences = chain_kl(current, references[0])
+        divergences = reverse_kl if reverse_kl is not None else chain_kl(current, references[0])
     return alpha * sum((cfg.magnet_head_scales[i] if i < len(cfg.magnet_head_scales) else 1) * v.mean()
                        for i, v in enumerate(divergences))
