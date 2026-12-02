@@ -106,6 +106,7 @@ function fighterOptions(select, fighters) {
 function updateOpponentChampions() {
   const entry = opponentList.find(o=>o.id===$("opponent").value);
   const allowed = entry?.champions ?? championList.map(({id})=>id);
+  fighterOptions($("playerChampion"),championList.filter(({id})=>!entry?.player_champions || entry.player_champions.includes(id)));
   const select = $("opponentChampion");
   fighterOptions(select,championList.filter(({id})=>allowed.includes(id)));
   select.disabled = allowed.length===1;
@@ -118,7 +119,6 @@ async function catalogue() {
   const data = await response.json();
   championList = data.champions;
   opponentList = data.opponents;
-  fighterOptions($("playerChampion"),championList);
   const opponent = $("opponent");
   const previous = opponent.value;
   options(opponent,data.opponents.map(({id,name})=>[id,name]),"未找到训练权重");
@@ -166,7 +166,7 @@ function connect() {
       starting = false;
       updateStartButton();
       $("start").textContent = "重新开局";
-      $("save").disabled = false;
+      $("save").disabled = Boolean(msg.frame.bushes);
       $("fullscreen").disabled = false;
       $("playerChampion").value = msg.frame.players[0].champion;
       $("opponentChampion").value = msg.frame.players[1].champion;
@@ -177,6 +177,7 @@ function connect() {
       $("arena").focus({preventScroll:true});
     } else if (msg.type === "frame") {
       liveFrames.push(msg.frame);
+      if (msg.frame.done) $("save").disabled = false;
       liveReceived = performance.now();
       if (mode === "live") {
         updateFrame(msg.frame);
@@ -302,7 +303,7 @@ function showResource(target,unit) {
 
 function fighterStatus(unit,rival,abilities) {
   return [unit.charm && "魅惑",unit.stun && "眩晕",unit.knockback && "击退",unit.cc && "击飞",
-    unit.fear && "恐惧",unit.root && "禁锢",unit.channel && "蓄力",unit.stealth && "隐匿",
+    unit.in_bush && (unit.visible ? "草丛内可见" : "已隐蔽"),unit.fear && "恐惧",unit.root && "禁锢",unit.channel && "蓄力",unit.stealth && "隐匿",
     unit.slow && "减速",unit.pull && "拉回",unit.untargetable && "不可选取",unit.wall_hang && "挂墙",
     unit.q2_ready && "精准礼仪二段就绪",unit.cage && "海克斯最后通牒",rival?.cage && "海克斯最后通牒限制",
     unit.r_left && `${abilities.R.label} ${unit.r_left.toFixed(1)}s`].filter(Boolean);
@@ -428,6 +429,8 @@ function updateHud(frame) {
   })) $("stat-"+stat).textContent = value ?? "–";
 }
 function fighterPanel(p,i,frame) {
+  if (mode === "live" && frame.bushes && !p.visible)
+    return element("div","fighter","敌方已隐蔽");
   const max = maxHp(p,frame);
   const {config} = championFor(p,frame);
   const abilities = activeAbilities(config,p);

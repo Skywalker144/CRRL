@@ -48,7 +48,7 @@ export function combatPose(unit,other,frame,wasMoving=false) {
   } else if (speed > (wasMoving ? 10 : 22) || unit.pull) {
     state = "run";
   }
-  const target = swing?.target ?? other.pos;
+  const target = swing?.target ?? other.pos ?? unit.pos;
   const distance = Math.hypot(target[0]-unit.pos[0],target[1]-unit.pos[1])-bodyRadius(other);
   return {unit,state,time,phase:clamp(phase),sequence,charged,distance};
 }
@@ -348,7 +348,8 @@ export class Fighter {
   }
   update(unit,other,frame,lift,aiming,locked) {
     this.setChampion(championFor(unit,frame));
-    this.anchor.visible = true;
+    this.anchor.visible = Boolean(unit.pos);
+    if (!unit.pos) return;
     const scale = bodyRadius(unit)/(unit.radius ?? 65);
     this.anchor.scale.setScalar(scale);
     this.anchor.position.set(unit.pos[0],lift,unit.pos[1]);

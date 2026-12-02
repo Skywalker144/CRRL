@@ -96,6 +96,11 @@ export class Scene {
     let lifts, configs;
     if (frame) {
       const [own,other] = players;
+      for (const bush of frame.bushes ?? []) {
+        const edge = circlePoints(bush.center,bush.radius,64);
+        g.surface(edge,"#356f45",null,.58);
+        g.stroke(edge,"#88bf6c",.85,3);
+      }
       const aimed = attackAim && mode==="live";
       const concealed = mode==="live" && other.visible===false;
       const highlighted = aimed && !concealed && other.hp>0 && !(other.untargetable>0);

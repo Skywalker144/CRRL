@@ -60,14 +60,15 @@ export function sampleFrames(frames,time) {
   const pastWeight = nextPast.t > past.t ? Math.min(1,(lag-past.t)/(nextPast.t-past.t)) : 0;
   const poses = posesThrough(frames,index);
   const players = a.players.map((p,i)=>{
-    const q = b.players[i];
+    if (!p.pos) return p;
+    const q = b.players[i].pos ? b.players[i] : p;
     const flash = !p.flash_used && q.flash_used;
     const sameCast = p.cast && p.cast === q.cast;
     const cc = p.cc ?? 0, nextCC = q.cc ?? 0;
     const ccContinues = cc > 0 && nextCC <= cc;
     const aaContinues = p.aa_windup > 0 && q.aa_windup <= p.aa_windup;
     const hp = blend(p.hp,q.hp,t);
-    const white = Math.max(hp,blend(past.players[i].hp,nextPast.players[i].hp,pastWeight));
+    const white = Math.max(hp,blend(past.players[i].hp ?? hp,nextPast.players[i].hp ?? hp,pastWeight));
     return {...p,
       pos: flash ? p.pos : vector(p.pos,q.pos,t),
       velocity: vector(p.velocity ?? [0,0],q.velocity ?? [0,0],t),
