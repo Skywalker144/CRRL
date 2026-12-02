@@ -24,6 +24,7 @@ if (( build_lol )); then
     "${CXX:-c++}" -std=c++17 -O3 -DNDEBUG -fPIC -shared -fopenmp -I"$header" -I"$pybind" \
         cpp/lol_arena/arena.cpp cpp/lol_arena/bindings.cpp -o "$build_folder/_arena$extension"
     mv -- "$build_folder/_arena$extension" "python/splab/games/lol/_arena$extension"
+    "$splab_python" cpp/lol_toplane/build_toplane.py
 fi
 if (( build_cr )); then
     numpy=$("$splab_python" -c 'import numpy; print(numpy.get_include())')
