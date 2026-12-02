@@ -1,11 +1,12 @@
 """Typed, normalized configuration shared by the launcher and checkpoints."""
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 import math
 from types import UnionType
 from typing import get_args, get_origin, get_type_hints
 
 from . import ROOT
+from .games import GAMES
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,11 @@ class Environment:
     limit: float | None = None
     games: int = 32
     threads: int = 4
+    enable_bushes: bool = False
+    start_level: int = 1
+    enable_shop: bool = True
+    timeout_value: float = field(default=-1.0, kw_only=True)
+    kill_time_bonus: float = field(default=0.0, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -74,6 +80,24 @@ class SelfPlay:
     oracle_win_threshold: float = 0.72
     oracle_patience: int = 3
     oracle_stability_tolerance: float = 0.02
+    search_mode: str = "none"
+    search_candidates: int = 12
+    search_full_sims: int = 32
+    search_cheap_sims: int = 0
+    cheap_search_prob: float = 0.85
+    search_policy_weight: float = 1.0
+    search_temperature: float = 1.2
+    selfplay_ratio: float = field(default=0.40, kw_only=True)
+    pfsp_ratio: float = field(default=0.35, kw_only=True)
+    exploiter_ratio: float = field(default=0.25, kw_only=True)
+    cf_regret_weight: float = field(default=0.0, kw_only=True)
+    prior_decay_updates: int = field(default=0, kw_only=True)
+    magnet_warmup_uniform: bool = field(default=False, kw_only=True)
+
+
+# Preserve the original mixed-league block's checkpoint representation.
+OPTIONAL_SELFPLAY = {name: getattr(SelfPlay, name)
+                     for name in ("selfplay_ratio", "pfsp_ratio", "exploiter_ratio", "cf_regret_weight")}
 
 
 @dataclass(frozen=True)
@@ -99,6 +123,21 @@ class Train:
     bf16: bool = True
     cuda_graph: bool = False
     policy_ema: float = 0.99
+    behavior_temperature: float = 1.0
+    vtrace_rho_bar: float = 1.0
+    vtrace_c_bar: float = 1.0
+    use_vtrace: bool = False
+    kl_target_low: float = field(default=0.0, kw_only=True)
+    kl_target_high: float = field(default=0.0, kw_only=True)
+    kl_lr_up: float = field(default=1.03, kw_only=True)
+    kl_lr_down: float = field(default=0.95, kw_only=True)
+    lr_scale_min: float = field(default=0.15, kw_only=True)
+    lr_scale_max: float = field(default=1.2, kw_only=True)
+    anchor_beta: float = field(default=0.0, kw_only=True)
+    kl_limit: float = field(default=0.0, kw_only=True)
+    shape_hold_updates: int = field(default=0, kw_only=True)
+    shape_decay_updates: int = field(default=0, kw_only=True)
+    ema_warmup: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -111,17 +150,24 @@ class Run:
     eval_every: int = 0
     eval_pairs: int = 8
     auto_plot: bool = False
+    max_snapshots: int | None = None
 
 
 PARTS = {"environment": Environment, "network": Network, "selfplay": SelfPlay,
          "train": Train, "run": Run}
+OPTIONAL_FIELDS = {
+    name: {f.name: f.default for f in fields(part)
+           if f.kw_only and (name != "selfplay" or f.name not in OPTIONAL_SELFPLAY)}
+    for name, part in PARTS.items()
+}
 FILES = dict(zip(PARTS, ("env.cfg", "net.cfg", "selfplay.cfg", "train.cfg", "run.cfg")))
 SCHEDULES = {"constant", "cosine", "power_law", "piecewise_hold_cosine"}
 SURROGATES = {"ppo", "ripo", "ripo_factored", "neurd"}
 MAGNETS = {"none", "uniform", "emagnet_rev", "emagnet_fwd", "window_rev",
            "window_fwd", "mix_rev", "rnad"}
-LEAGUES = {"selfplay", "uniform_fsp", "stratified_pfsp", "league", "p2sro"}
+LEAGUES = {"selfplay", "uniform_fsp", "stratified_pfsp", "league", "mixed_league", "p2sro"}
 CHAMPIONS = tuple(sorted(path.stem for path in (ROOT / "spec" / "champions").glob("*.json")))
+ENTROPY_MINIMA = {"lol": (.22, .45, .15), "cr": (.22, 1.0), "lol_toplane": (.22, .45, .15, .15)}
 
 
 @dataclass(frozen=True)
@@ -140,7 +186,23 @@ class Config:
         def section(part):
             return {key: list(value) if isinstance(value, tuple) else value
                     for key, value in asdict(part).items()}
-        return {name: section(getattr(self, name)) for name in PARTS}
+        data = {name: section(getattr(self, name)) for name in PARTS}
+        if not self.environment.enable_bushes:
+            del data["environment"]["enable_bushes"]
+        if self.game != "lol_toplane":
+            for key in ("start_level", "enable_shop"):
+                del data["environment"][key]
+        if self.run.max_snapshots is None:
+            del data["run"]["max_snapshots"]
+        settings = data["selfplay"]
+        if self.selfplay.league_mode != "mixed_league" and all(settings[k] == v for k, v in OPTIONAL_SELFPLAY.items()):
+            for key in OPTIONAL_SELFPLAY:
+                del settings[key]
+        for name, defaults in OPTIONAL_FIELDS.items():
+            for key, default in defaults.items():
+                if data[name][key] == default:
+                    del data[name][key]
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Config":
@@ -159,15 +221,30 @@ class Config:
         parts = {}
         for name, part in PARTS.items():
             schema = get_type_hints(part)
-            if not isinstance(data[name], dict) or set(data[name]) != schema.keys():
+            raw = data[name]
+            if isinstance(raw, dict):
+                raw = {**OPTIONAL_FIELDS[name], **raw}
+            if name == "environment" and isinstance(raw, dict):
+                raw = {"enable_bushes": False, **raw}
+                if raw.get("game") != "lol_toplane":
+                    raw = {"start_level": 1, "enable_shop": True, **raw}
+            if name == "run" and isinstance(raw, dict):
+                raw = {"max_snapshots": None, **raw}
+            if (name == "selfplay" and isinstance(raw, dict) and raw.get("league_mode") != "mixed_league"
+                    and OPTIONAL_SELFPLAY.keys().isdisjoint(raw)):
+                raw = {**raw, **OPTIONAL_SELFPLAY}
+            if not isinstance(raw, dict) or set(raw) != schema.keys():
                 raise ValueError(f"Invalid fields in {name}")
-            parts[name] = part(**{key: value(kind, data[name][key], f"{name}.{key}")
+            parts[name] = part(**{key: value(kind, raw[key], f"{name}.{key}")
                                  for key, kind in schema.items()})
         return cls(**parts).validate()
 
     def signature(self) -> dict:
         environment = self.serializable()["environment"]
-        keys = ("game", "champions") if self.game == "lol" else ("game", "deck", "pool")
+        keys = {"lol": ("game", "champions"), "cr": ("game", "deck", "pool"),
+                "lol_toplane": ("game", "limit", "start_level", "enable_shop")}[self.game]
+        if self.environment.enable_bushes:
+            keys += ("enable_bushes",)
         return {
             "environment": {key: environment[key] for key in keys},
             "network": self.serializable()["network"],
@@ -175,7 +252,7 @@ class Config:
         }
 
     def entropy_minima(self) -> tuple[float, ...]:
-        return self.selfplay.entropy_targets or ((.22, .45, .15) if self.game == "lol" else (.22, 1.0))
+        return self.selfplay.entropy_targets or ENTROPY_MINIMA[self.game]
 
     def validate(self) -> "Config":
         e, n, s, t, r = self.environment, self.network, self.selfplay, self.train, self.run
@@ -190,7 +267,16 @@ class Config:
                 values = value if isinstance(value, tuple) else (value,)
                 require(all(not isinstance(v, float) or math.isfinite(v) for v in values),
                         f"{raw.name} must be finite")
-        require(e.game in {"lol", "cr"}, "environment.game must be lol or cr")
+        require(e.game in GAMES, f"environment.game must be one of {GAMES}")
+        require(e.timeout_value == -1 or 0 <= e.timeout_value <= 1, "timeout_value must be -1 or in [0, 1]")
+        require(0 <= e.kill_time_bonus < 1, "kill_time_bonus must be in [0, 1)")
+        require(e.game == "lol" or e.timeout_value == -1 and e.kill_time_bonus == 0,
+                "timeout_value and kill_time_bonus require lol")
+        if e.game != "lol_toplane":
+            require(e.start_level == 1 and e.enable_shop, "start_level and enable_shop require lol_toplane")
+        if e.enable_bushes:
+            require(e.game == "lol" and e.champions == ("aatrox",), "Bush vision requires an Aatrox mirror")
+            require(s.search_mode == "none", "Full-state search cannot act under fog of war")
         if e.game == "lol":
             require(e.champions and set(e.champions) <= set(CHAMPIONS)
                     and len(set(e.champions)) == len(e.champions), "Invalid LoL champion roster")
@@ -200,6 +286,14 @@ class Config:
             require(e.limit is None or e.limit > 0, "LoL limit must be positive")
             require(not t.cuda_graph, "cuda_graph is available for stateless CR inference")
             require(t.shape_weight == 0, "Dense shaping is available for CR BattleNet")
+        elif e.game == "lol_toplane":
+            require(e.champions == ("aatrox",), "Top lane requires an Aatrox mirror")
+            require(1 <= e.start_level <= 11, "Top lane start_level must be in [1, 11]")
+            require(e.limit is None or 0 < e.limit < (2**31 - 1) // 30, "Invalid top lane time limit")
+            require(n.heads >= 1 and n.width % n.heads == 0, "Top lane width must be divisible by heads")
+            require(not t.cuda_graph and t.shape_weight == t.auxiliary_weight == 0,
+                    "Top lane requires terminal W/D/L training without CUDA graphs or auxiliary losses")
+            require(s.prior_mode == "none", "Top lane has no game-specific prior")
         else:
             from .games.cr.catalog import CLASSIC_DECKS
             require(e.deck in {"classic6", "random"} or e.deck in CLASSIC_DECKS
@@ -210,6 +304,30 @@ class Config:
             require(n.heads >= 1 and n.width % n.heads == 0, "CR width must be divisible by heads")
             require(not n.privileged_critic, "CR BattleNet uses a public critic")
         require(min(e.games, e.threads, n.width, n.layers) >= 1, "Invalid environment or network size")
+        require(s.search_mode in {"none", "sm_mcts"}, "Unknown search_mode")
+        require(s.cf_regret_weight >= 0, "cf_regret_weight must be nonnegative")
+        require(s.prior_decay_updates >= 0, "prior_decay_updates must be nonnegative")
+        if s.cf_regret_weight:
+            require(e.game == "cr" or n.privileged_critic, "LoL counterfactual Q requires privileged_critic")
+        if s.cf_regret_weight or s.league_mode == "mixed_league":
+            require(s.search_mode == "none", "Mixed league and counterfactual regret require model-free play")
+        if s.league_mode == "mixed_league":
+            ratios = (s.selfplay_ratio, s.pfsp_ratio, s.exploiter_ratio)
+            require(min(ratios) >= 0 and math.isclose(sum(ratios), 1, rel_tol=0, abs_tol=1e-12),
+                    "Mixed league ratios must be nonnegative and sum to one")
+            require(s.active_opponents >= sum(x > 0 for x in ratios[1:]),
+                    "active_opponents must accommodate each enabled frozen opponent group")
+        require(0 <= s.cheap_search_prob <= 1 and 0 <= s.search_cheap_sims <= s.search_full_sims
+                and min(s.search_candidates, s.search_full_sims, s.search_temperature) > 0
+                and s.search_policy_weight >= 0, "Invalid search budget, temperature or weight")
+        require(t.behavior_temperature > 0 and 0 < t.vtrace_c_bar <= t.vtrace_rho_bar,
+                "Expected a positive behavior temperature and 0 < vtrace_c_bar <= vtrace_rho_bar")
+        if s.search_mode == "sm_mcts":
+            require(e.game == "lol", "sm_mcts requires a LoL duel")
+            require(not t.use_vtrace and t.behavior_temperature == 1,
+                    "V-trace requires a model-free policy objective")
+            require(s.magnet_mode != "rnad" or s.rnad_mode != "reward_transform",
+                    "R-NaD reward-transform advantages require a model-free surrogate")
         require(s.surrogate in SURROGATES and s.magnet_mode in MAGNETS and s.league_mode in LEAGUES,
                 "Unknown surrogate, magnet_mode or league_mode")
         require(s.prior_mode in {"none", "game_default"} and
@@ -227,9 +345,10 @@ class Config:
                 and len(set(s.mix_fractions)) == len(s.mix_fractions), "Expected distinct mix_fractions in (0, 1)")
         require(min(s.magnet_alpha, s.magnet_damping, s.exploration_alpha,
                     *s.magnet_head_scales, *s.entropy_targets) >= 0, "Negative regularization setting")
-        require(all(len(values) <= (3 if self.game == "lol" else 2)
+        heads = len(ENTROPY_MINIMA[self.game])
+        require(all(len(values) <= heads
                     for values in (s.magnet_head_scales, s.entropy_targets)), "Too many action head settings")
-        require(s.exploration != "entropy_barrier" or len(self.entropy_minima()) == (3 if self.game == "lol" else 2),
+        require(s.exploration != "entropy_barrier" or len(self.entropy_minima()) == heads,
                 "Entropy barrier requires one target per action head")
         require(s.magnet_mode != "mix_rev" or len(set(s.magnet_head_scales)) <= 1,
                 "Joint mixture KL uses a single coefficient")
@@ -248,9 +367,16 @@ class Config:
                         t.lr_hold_updates) >= 0, "Invalid training sizes, rates or weights")
         require(all(0 <= x <= 1 for x in (t.lr_floor, t.lambda_v, t.lambda_a, t.shape_gamma, t.policy_ema)),
                 "Expected training fractions in [0, 1]")
+        require(min(t.kl_target_low, t.kl_target_high) >= 0
+                and (t.kl_target_high == 0 or t.kl_target_low <= t.kl_target_high), "Invalid KL targets")
+        require(t.kl_lr_up >= 1 and 0 < t.kl_lr_down <= 1, "Invalid KL learning rate multipliers")
+        require(0 < t.lr_scale_min <= 1 <= t.lr_scale_max, "Invalid learning rate scale bounds")
+        require(min(t.anchor_beta, t.kl_limit, t.shape_hold_updates, t.shape_decay_updates) >= 0,
+                "Anchor KL and shaping settings must be nonnegative")
         require(t.auxiliary_weight == 0 or n.auxiliary, "auxiliary_weight requires network.auxiliary")
         require(r.seed >= 0 and r.snapshot_every > 0 and r.eval_pairs > 0 and r.eval_every >= 0,
                 "Invalid seed or publication intervals")
+        require(r.max_snapshots is None or r.max_snapshots >= 2, "max_snapshots needs room for initial and latest")
         validate_budget(r.updates, r.max_hours)
         require(r.device == "cpu" or r.device == "cuda" or
                 (r.device.startswith("cuda:") and r.device[5:].isdecimal()), "Invalid run.device")
