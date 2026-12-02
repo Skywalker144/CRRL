@@ -8,7 +8,7 @@ import runpy
 import sys
 
 from . import ROOT, __version__
-from .profiles import load_profile
+from .profiles import load_profile, profile_path
 from .run import launch_plan
 
 
@@ -30,14 +30,15 @@ def parser():
     cli = argparse.ArgumentParser(prog="splab", allow_abbrev=False)
     cli.add_argument("--version", action="version", version=__version__)
     commands = cli.add_subparsers(dest="command", required=True)
-    check = commands.add_parser("check-config", help="expand and validate an arm profile")
+    check = commands.add_parser("check-config", help="expand and validate an arm or experiment profile")
     profile_arg(check)
     run = commands.add_parser("run", help="train or resume one arm")
     profile_arg(run)
     run.add_argument("--run-dir", type=Path)
     run.add_argument("--updates", type=int)
-    run.add_argument("--max-hours", type=float)
+    run.add_argument("--max-hours", "--hours", type=float)
     run.add_argument("--device")
+    run.add_argument("--allocator-limit-mib", type=int, help="CUDA allocator budget for this process")
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--updates-only", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--time-only", action="store_true", help=argparse.SUPPRESS)
@@ -79,8 +80,13 @@ def main(argv=None):
         cli.error(f"{args.command} requires --config or CONFIG_DIR")
     try:
         if args.command == "check-config":
-            config, _ = load_profile(args.config)
-            output(config.serializable())
+            exp = profile_path(args.config, "exp.cfg")
+            if exp.name == "exp.cfg" and exp.is_file():
+                from .experiment import experiment_plan
+                output(experiment_plan(exp))
+            else:
+                config, _ = load_profile(args.config)
+                output(config.serializable())
         elif args.command == "run":
             config, folder, updates, hours = launch_plan(args.config, run_dir=args.run_dir, updates=args.updates,
                                                           max_hours=args.max_hours, device=args.device)
@@ -88,9 +94,13 @@ def main(argv=None):
                 hours = None
             if args.time_only:
                 updates = None
+            if args.allocator_limit_mib is not None:
+                from .run import limit_cuda_allocator
+                limit_cuda_allocator(config.run.device, args.allocator_limit_mib, dry_run=args.dry_run)
             if args.dry_run:
                 output(dict(config=config.serializable(), output=str(folder), updates=updates, max_hours=hours,
-                            resume=args.resume, weights=str(args.weights) if args.weights else None))
+                            resume=args.resume, weights=str(args.weights) if args.weights else None,
+                            allocator_limit_mib=args.allocator_limit_mib))
             else:
                 from .run import run
                 return run(config, folder, updates, hours, weights=args.weights, resume=args.resume)
