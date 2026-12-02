@@ -46,7 +46,8 @@ bool mage_travel(ChampionId id, int slot, int command) {
 }
 }
 
-bool Game::mage_legal(int i, int command, const Fighter& enemy, double t) const {
+bool Game::mage_legal(int i, int command, const Frame& frame, double t) const {
+    const auto& enemy = frame.p[1-i];
     const auto& p = current.p[i];
     const auto& kit = config(i);
     const std::array<double,4> cooldown{p.q_ready,p.w_ready,p.e_ready,p.r_ready};
@@ -66,7 +67,7 @@ bool Game::mage_legal(int i, int command, const Fighter& enemy, double t) const 
         }
         if (command == R) {
             double range = kit.abilities[RSlot].range;
-            return (p.pos-enemy.pos).norm2() <= range*range && ready(enemy.untargetable,t) && visible(1-i,enemy,t);
+            return (p.pos-enemy.pos).norm2() <= range*range && ready(enemy.untargetable,t) && is_enemy_visible(i,frame,t);
         }
     }
     if (kit.champion == ChampionId::Ekko && command == E)
@@ -345,7 +346,7 @@ void Game::resolve_mage(int i, Combat& combat) {
             }
             case ObjectKind::HweiEW: {
                 const auto& spell = kit.abilities[EWSlot];
-                if (!can_hit(object.pos,object.radius) || !visible(1-i,b,t)) break;
+                if (!can_hit(object.pos,object.radius) || !is_enemy_visible(i,current,t)) break;
                 auto shot = mage_shot(MissileKind::HweiEW,object.pos,(b.pos-object.pos).unit(),c.radius*3,
                     spell.speed,spell.line_width,spell.damage);
                 shot.activate = t+.3;

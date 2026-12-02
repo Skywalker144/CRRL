@@ -1,6 +1,7 @@
 #include "arena.hpp"
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <omp.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -41,6 +42,12 @@ Config read_config(const py::dict& d) {
     auto id = std::find(champion_names.begin(),champion_names.end(),champion);
     if (id == champion_names.end()) throw std::invalid_argument("unknown champion: "+champion);
     c.champion = static_cast<ChampionId>(id-champion_names.begin());
+    if (a.contains("enable_bushes")) {
+        if (!py::isinstance<py::bool_>(a["enable_bushes"])) throw std::invalid_argument("enable_bushes must be boolean");
+        c.enable_bushes = a["enable_bushes"].cast<bool>();
+        if (c.enable_bushes && c.champion != ChampionId::Aatrox)
+            throw std::invalid_argument("bush vision requires the Aatrox mirror matchup");
+    }
 #define N(member, section, key) c.member = number(section,key)
 #define RANK(member, section, key) c.member = rank(section,key,#section)
     N(radius,a,"radius"); N(spawn_min,a,"spawn_min"); N(spawn_max,a,"spawn_max");
@@ -203,7 +210,7 @@ std::vector<Config> read_configs(const py::object& source) {
     for (auto value : seq) configs.push_back(read_config(value.cast<py::dict>()));
     const auto& first = configs.front();
     for (const auto& c : configs) {
-        if (c.radius != first.radius || c.spawn_min != first.spawn_min || c.spawn_max != first.spawn_max
+        if (c.enable_bushes != first.enable_bushes || c.radius != first.radius || c.spawn_min != first.spawn_min || c.spawn_max != first.spawn_max
             || c.hz != first.hz || c.limit != first.limit || c.tail_seconds != first.tail_seconds
             || c.decision_ticks != first.decision_ticks || c.delay_ticks != first.delay_ticks)
             throw std::invalid_argument("matchup specs must share arena settings");
@@ -347,7 +354,11 @@ py::dict snapshot(const Game& g) {
         d["resource"] = p.resource;
         d["resource_max"] = c.resource_max;
         d["resource_type"] = resource_names[static_cast<int>(c.resource_type)];
-        bool seen = g.visible(i,p,t);
+        bool seen = g.is_enemy_visible(1-i,g.current,t);
+        if (c.enable_bushes) {
+            d["in_bush"] = g.bush_at(p.pos) >= 0;
+            d["reveal_left"] = left(p.reveal_end);
+        }
         d["visible"] = seen; d["stealth"] = seen ? 0. : left(p.stealth);
         d["fear"] = left(p.fear); d["root"] = left(p.root); d["channel"] = left(p.channel);
         d["hwei_book"] = p.hwei_book;
@@ -427,11 +438,17 @@ py::dict snapshot(const Game& g) {
     }
     for (const auto& event : visual.events) events.append(describe(event));
     const auto& first = g.config(0);
-    return py::dict("t"_a=t,"tick"_a=g.clock.tick,"limit"_a=g.c.limit,"radius"_a=g.c.radius,
+    py::dict frame("t"_a=t,"tick"_a=g.clock.tick,"limit"_a=g.c.limit,"radius"_a=g.c.radius,
                     "hp_max"_a=first.hp,"done"_a=g.clock.done,"kill"_a=g.clock.kill,"score"_a=g.clock.score,
                     "players"_a=players,"missiles"_a=missiles,"tethers"_a=tethers,"delayed"_a=delayed,
                     "events"_a=events,"zones"_a=zones,"objects"_a=objects,"timings"_a=player_timings(first,g.current.p[0].form),
                     "champion"_a=champion_names[static_cast<int>(first.champion)]);
+    if (g.c.enable_bushes) {
+        py::list bushes;
+        for (const auto& b : lane_bushes(g.c.radius)) bushes.append(py::dict("center"_a=xy(b.center),"radius"_a=b.radius));
+        frame["bushes"] = bushes;
+    }
+    return frame;
 }
 
 constexpr std::array<const char*,METRICS> stats_names{
@@ -460,9 +477,11 @@ struct ObservationArrays {
     Observation rows;
     std::vector<py::ssize_t> shape;
 
-    ObservationArrays(std::vector<py::ssize_t> leading, bool privileged) : shape(std::move(leading)) {
+    py::ssize_t globals;
+    ObservationArrays(std::vector<py::ssize_t> leading, bool privileged, bool bushes)
+        : shape(std::move(leading)), globals(global_fields.size()+(bushes ? vision_fields.size() : 0)) {
         rows = {
-            field<float>("global_feat",{global_fields.size()}),
+            field<float>("global_feat",{globals}),
             field<std::uint8_t>("global_cats",{global_categories.size()}),
             field<float>("fighter_feat",{2,fighter_fields.size()}),
             field<std::uint8_t>("fighter_cats",{2,fighter_categories.size()}),
@@ -490,7 +509,7 @@ struct ObservationArrays {
 
     Observation at(int row) const {
         return {
-            rows.global_feat+row*global_fields.size(),rows.global_cats+row*global_categories.size(),
+            rows.global_feat+row*globals,rows.global_cats+row*global_categories.size(),
             rows.fighter_feat+2*row*fighter_fields.size(),rows.fighter_cats+2*row*fighter_categories.size(),
             rows.entity_feat+row*max_entities*entity_fields.size(),rows.entity_cats+row*max_entities*entity_categories.size(),
             rows.entity_mask+row*max_entities,rows.legal_cmd+row*num_cmds,rows.uses_dir+row*num_cmds,rows.uses_dist+row*num_cmds,
@@ -501,16 +520,32 @@ struct ObservationArrays {
     }
 };
 
+using Roster = std::shared_ptr<const std::vector<Config>>;
+
 struct Duel {
-    std::vector<Config> configs;
+    Roster roster;
     Game g;
-    Duel(const py::object& d,std::uint64_t seed) : configs(read_configs(d)),g(configs.front(),configs.back(),seed,true) {
-        if (configs.size() > 2) throw std::invalid_argument("Duel expects a spec or an ordered pair");
+    bool mirrored = false;
+    Duel(const py::object& d,std::uint64_t seed)
+        : roster(std::make_shared<const std::vector<Config>>(read_configs(d))),
+          g(roster->front(),roster->back(),seed,true) {
+        if (roster->size() > 2) throw std::invalid_argument("Duel expects a spec or an ordered pair");
+    }
+    Duel(Roster owner,const Game& game,bool mirror) : roster(std::move(owner)),g(game),mirrored(mirror) {}
+    py::dict observe_pair() const {
+        ObservationArrays out({2},false,g.c.enable_bushes);
+        for (int i=0;i<2;++i) g.observe(i,mirrored,out.at(i));
+        return out.arrays;
+    }
+    std::optional<double> step(std::array<int,3> a,std::array<int,3> b) {
+        g.advance({g.action(0,a[0],a[1],a[2],mirrored),g.action(1,b[0],b[1],b[2],mirrored)},g.c.decision_ticks);
+        if (g.clock.done) return 2*g.clock.score-1;
+        return std::nullopt;
     }
     py::dict observe(int i, bool mirror, bool privileged = false) const {
         if (i<0 || i>1) throw std::invalid_argument("seat must be 0 or 1");
-        ObservationArrays out({},privileged);
-        g.observe(i,mirror,out.at(0));
+        ObservationArrays out({},privileged,g.c.enable_bushes);
+        g.observe(i,mirror!=mirrored,out.at(0));
         return out.arrays;
     }
     void scenario(std::array<std::array<double,2>,2> pos,std::array<double,2> hp) {
@@ -530,14 +565,15 @@ struct Duel {
                 return int(v);
             };
             a[i] = point[i] ? g.point(integer(x[0],ATTACK_MOVE),{x[1],x[2]},i)
-                            : g.action(i,integer(x[0],num_cmds-1),integer(x[1],num_dirs-1),integer(x[2],num_dists-1),false);
+                            : g.action(i,integer(x[0],num_cmds-1),integer(x[1],num_dirs-1),integer(x[2],num_dists-1),mirrored);
         }
         g.advance(a,ticks,apply);
     }
 };
 struct Batch {
     using Matchup = std::array<std::uint16_t,2>;
-    std::vector<Config> configs;
+    Roster roster;
+    const std::vector<Config>& configs;
     const Config& c;
     int n, threads;
     bool swap;
@@ -545,7 +581,7 @@ struct Batch {
     std::vector<unsigned char> mirror;
     std::vector<Matchup> matchups;
     Batch(const py::object& d,int count,std::uint64_t seed,int workers,bool augment,bool swap_pair)
-        : configs(read_configs(d)),c(configs.front()),n(count),threads(workers),swap(swap_pair) {
+        : roster(std::make_shared<const std::vector<Config>>(read_configs(d))),configs(*roster),c(configs.front()),n(count),threads(workers),swap(swap_pair) {
         if (n<1 || n>65536 || threads<1 || threads>256) throw std::invalid_argument("invalid batch size or thread count");
         games.reserve(n);
         mirror.resize(n);
@@ -582,7 +618,7 @@ struct Batch {
         for (int k=0;k<n;++k) reset(k,seeds[k]);
     }
     py::dict observe(bool privileged = false) const {
-        ObservationArrays out({n,2},privileged);
+        ObservationArrays out({n,2},privileged,c.enable_bushes);
         {
             py::gil_scoped_release unlock;
             #pragma omp parallel for num_threads(threads) if(n>=64)
@@ -646,13 +682,14 @@ struct Batch {
     }
     std::size_t bytes_per_game() const {
         return (c.delay_ticks+2)*sizeof(Frame)+sizeof(Clock)+sizeof(Stats)+sizeof(SeatStats)
-            +c.tail_ticks()*sizeof(double)+sizeof(Game::recent_trail)+1+sizeof(Matchup);
+            +c.tail_ticks()*sizeof(double)+sizeof(Game::recent_trail)+1+sizeof(Matchup)
+            +(c.enable_bushes ? sizeof(Game::last_seen_tick) : 0);
     }
-    static constexpr std::string_view state_magic = "LOLRL-native-5";
+    std::string_view state_magic() const { return c.enable_bushes ? "SPLab-bushes-1" : "LOLRL-native-5"; }
     py::bytes state() const {
-        std::string buffer(state_magic);
-        buffer.resize(state_magic.size()+n*bytes_per_game());
-        char* p=buffer.data()+state_magic.size();
+        std::string buffer(state_magic());
+        buffer.resize(state_magic().size()+n*bytes_per_game());
+        char* p=buffer.data()+state_magic().size();
         auto write=[&](const auto* data,std::size_t count) {
             std::size_t bytes=sizeof(*data)*count;
             std::memcpy(p,data,bytes);
@@ -665,15 +702,16 @@ struct Batch {
             write(g.history.data(),g.history.size()); write(g.distances.data(),g.distances.size());
             write(&g.recent_trail,1);
             write(&mirror[k],1);
+            if (c.enable_bushes) write(&g.last_seen_tick,1);
             write(&matchups[k],1);
         }
         return py::bytes(buffer);
     }
     void load(const std::string& buffer) {
         auto stride = bytes_per_game();
-        if (buffer.compare(0,state_magic.size(),state_magic) != 0 || buffer.size() != state_magic.size()+n*stride)
+        if (buffer.compare(0,state_magic().size(),state_magic()) != 0 || buffer.size() != state_magic().size()+n*stride)
             throw std::invalid_argument("native arena state version or size mismatch");
-        const char* p=buffer.data()+state_magic.size();
+        const char* p=buffer.data()+state_magic().size();
         for (int k=0;k<n;++k) {
             Matchup pair;
             std::memcpy(&pair,p+(k+1)*stride-sizeof(pair),sizeof(pair));
@@ -698,6 +736,7 @@ struct Batch {
             read(g.distances.data(),g.distances.size());
             read(&g.recent_trail,1);
             read(&mirror[k],1);
+            if (c.enable_bushes) read(&g.last_seen_tick,1);
             read(&matchups[k],1);
         }
     }
@@ -712,6 +751,7 @@ PYBIND11_MODULE(_arena,m) {
     m.attr("AATROX_ENTITY_LIMIT")=aatrox_entity_limit;
     m.attr("CHAMPIONS")=py::cast(champion_names);
     m.attr("NUM_ENTITY_KINDS")=num_entity_kinds;
+    m.attr("VISION_FIELDS")=py::cast(vision_fields);
     m.attr("OBS_FIELDS")=py::dict("global_feat"_a=global_fields,"global_cats"_a=global_categories,
         "fighter_feat"_a=fighter_fields,"fighter_cats"_a=fighter_categories,
         "entity_feat"_a=entity_fields,"entity_cats"_a=entity_categories,
@@ -738,6 +778,9 @@ PYBIND11_MODULE(_arena,m) {
     py::class_<Duel>(m,"Duel")
         .def(py::init<const py::object&,std::uint64_t>(),"spec"_a,"seed"_a=0)
         .def("reset",[](Duel& v,std::uint64_t seed) { v.g.reset(seed); })
+        .def("clone",[](const Duel& v) { return Duel(v); })
+        .def("step",&Duel::step)
+        .def("observe_pair",&Duel::observe_pair)
         .def("scenario",&Duel::scenario)
         .def("observe",[](const Duel& v,int i,bool mirror) { return v.observe(i,mirror); },"seat"_a,"mirror"_a=false)
         .def("observe_privileged",[](const Duel& v,int i,bool mirror) { return v.observe(i,mirror,true); },"seat"_a,"mirror"_a=false)
@@ -751,6 +794,7 @@ PYBIND11_MODULE(_arena,m) {
         });
     py::class_<Batch>(m,"Batch")
         .def(py::init<const py::object&,int,std::uint64_t,int,bool,bool>(),"spec"_a,"count"_a,"seed"_a=0,"threads"_a=8,"mirror"_a=true,"swap"_a=true)
+        .def("duel",[](const Batch& v,std::size_t i) { return Duel(v.roster,v.games.at(i),v.mirror.at(i)==2); })
         .def("seeds",&Batch::seeds)
         .def("observe",[](const Batch& v) { return v.observe(); })
         .def("observe_privileged",[](const Batch& v) { return v.observe(true); })

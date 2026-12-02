@@ -17,15 +17,14 @@ bool zed_shadow_ready(const WorldObject& shadow,double t) {
 }
 }
 
-bool Game::assassin_legal(int i, int command, const Fighter& enemy, double t, double enemy_time) const {
+bool Game::assassin_legal(int i, int command, const Fighter& enemy, double t, bool targetable) const {
     const auto& p = current.p[i];
     const auto& kit = config(i);
     const auto& spell = kit.abilities[command-Q];
     std::array<double,4> cooldown{p.q_ready,p.w_ready,p.e_ready,p.r_ready};
     bool ready_to_cast = ready(cooldown[command-Q],t) && p.resource+eps >= spell.cost;
     const auto& live_enemy = current.p[1-i];
-    bool can_target = visible(1-i,enemy,enemy_time) && visible(1-i,live_enemy,t)
-        && ready(enemy.untargetable,enemy_time) && ready(live_enemy.untargetable,t);
+    bool can_target = targetable && ready(live_enemy.untargetable,t);
     bool rooted = p.root > t;
     auto lock = [&](double range) { return can_target && in_circle(p.pos,enemy.pos,range); };
     switch (kit.champion) {
@@ -213,7 +212,7 @@ void Game::cast_assassin(int i, const Action& a, double t) {
         } else {
             start(spell.cast);
             if (a.cmd == Q && !a.point) {
-                Vec known = known_position(1-i,delayed().p[1-i],history_now());
+                Vec known = known_position(1-i);
                 p.cast_target = p.pos+a.dir*std::min((known-p.pos).norm(),spell.range);
             }
             if (a.cmd == R) {
@@ -465,12 +464,12 @@ void Game::resolve_assassin(int i, Combat& combat) {
     if (kit.champion == ChampionId::Akali && cmd == R) {
         if (p.cast_variant == 1) {
             if (locked(p,t) || p.root > t) { p.cast = NOOP; return; }
-            Vec direction = visible(1-i,b,t) ? delta.unit() : p.cast_dir;
+            Vec direction = is_enemy_visible(i,current,t) ? delta.unit() : p.cast_dir;
             p.cast_variant = 3;
             p.r_next = t+spell.delay;
             p.recast_r = p.r_end = p.cast_start+spell.duration;
             p.r_charges = 1;
-            double dash_dist = visible(1-i,b,t) && delta.dot(direction) > 0
+            double dash_dist = is_enemy_visible(i,current,t) && delta.dot(direction) > 0
                 ? std::clamp(delta.norm()+150.,750.,900.) : 750.;
             apply_dash(i,p.pos+direction*dash_dist,spell.speed,AkaliUltimateDash,t);
             return;
@@ -551,7 +550,7 @@ void Game::resolve_assassin(int i, Combat& combat) {
         if (cmd == Q) {
             bool melee = p.cast_variant == 2;
             bool hit = targetable && (melee
-                ? visible(1-i,b,t) && in_circle(p.pos,b.pos,spell.inner+body(i,p,t)+target_body)
+                ? is_enemy_visible(i,current,t) && in_circle(p.pos,b.pos,spell.inner+body(i,p,t)+target_body)
                 : arrived);
             if (hit) combat.hit(i,raw*(melee ? 1.5 : 1.),0);
             p.aa_ready = t;
@@ -601,7 +600,7 @@ void Game::resolve_assassin(int i, Combat& combat) {
             strike("zed_e",targetable && (self || copies));
         } else if (cmd == R) {
             p.r_next = t+spell.delay;
-            if (targetable && visible(1-i,b,t)) {
+            if (targetable && is_enemy_visible(i,current,t)) {
                 Vec from = p.pos;
                 p.pos = clamp(i,b.pos+delta.unit()*125.);
                 p.mark_kind = MarkKind::ZedR;

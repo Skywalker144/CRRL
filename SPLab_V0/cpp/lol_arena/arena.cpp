@@ -1,4 +1,5 @@
 #include "arena.hpp"
+#include <tuple>
 #include <utility>
 
 namespace arena {
@@ -120,7 +121,7 @@ Game::Game(const Config& config, std::uint64_t seed, bool render)
     : Game(config,config,seed,render) {}
 Game::Game(const Config& first, const Config& second, std::uint64_t seed, bool render)
     : c(first), history(c.delay_ticks+1), distances(c.tail_ticks()), seats{&first,&second},
-      visual(render ? std::make_unique<Visuals>() : nullptr) { reset(seed); }
+      visual(render ? std::optional<Visuals>(std::in_place) : std::nullopt) { reset(seed); }
 
 double Game::random() {
     std::uint64_t z = (clock.rng += 0x9e3779b97f4a7c15ULL);
@@ -171,7 +172,19 @@ void Game::scenario(std::array<Vec,2> positions, std::array<double,2> hp) {
         recent_trail[i].fill({p.pos,p.hp,0});
         if (kit.champion == ChampionId::Ekko) p.echo_pos = p.pos;
     }
+    if (c.enable_bushes) {
+        last_seen_tick.fill(-1);
+        for (int i = 0; i < 2; ++i) {
+            if (!is_enemy_visible(i,current,0)) {
+                // Never aim a newly spawned observer at a concealed opponent.
+                auto& p = current.p[i];
+                p.face = p.pos.norm2() > eps ? (p.pos*-1).unit() : Vec{i ? -1. : 1.,0};
+                current.p[1-i].seen_pos = {};
+            }
+        }
+    }
     std::fill(history.begin(),history.end(),current);
+    if (c.enable_bushes) update_bush_memory();
     std::fill(distances.begin(),distances.end(),0.);
 }
 double Game::ad(int i, const Fighter& p, double t) const {
@@ -240,9 +253,44 @@ const Ability& Game::ability(int i, const Fighter& p, int command) const {
     int slot = command-Q+(p.form && command != R ? 4 : 0);
     return config(i).abilities[slot];
 }
-bool Game::visible(int, const Fighter& p, double t) const { return ready(p.stealth,t) || p.reveal_end > t; }
-Vec Game::known_position(int seat, const Fighter& historical, double time) const {
-    return visible(seat,historical,time) ? historical.pos : historical.seen_pos;
+int Game::bush_at(Vec pos) const {
+    const auto bushes = lane_bushes(c.radius);
+    for (int b = 0; b < int(bushes.size()); ++b) {
+        if ((pos-bushes[b].center).norm2() <= bushes[b].radius*bushes[b].radius) return b;
+    }
+    return -1;
+}
+
+bool Game::is_enemy_visible(int observer, const Frame& frame, double t) const {
+    const auto& enemy = frame.p[1-observer];
+    if (enemy.reveal_end > t) return true;
+    if (!ready(enemy.stealth,t)) return false;
+    if (!c.enable_bushes) return true;
+    int bush = bush_at(enemy.pos);
+    const auto& own = frame.p[observer];
+    double facecheck_radius = config(observer).body + config(1-observer).body;
+    return bush < 0 || bush_at(own.pos) == bush || (enemy.pos-own.pos).norm2() <= facecheck_radius*facecheck_radius;
+}
+
+void Game::reveal_bush_cast(int seat, double t) {
+    if (c.enable_bushes && bush_at(current.p[seat].pos) >= 0)
+        current.p[seat].reveal_end = t + 1.5;
+}
+
+void Game::update_bush_memory() {
+    for (int i = 0; i < 2; ++i) {
+        if (is_enemy_visible(i,current,now()) && is_enemy_visible(i,delayed(),history_now())) {
+            current.p[1-i].seen_pos = delayed().p[1-i].pos;
+            last_seen_tick[i] = std::max(0,clock.tick-c.delay_ticks);
+        }
+    }
+}
+
+Vec Game::known_position(int target) const {
+    if (c.enable_bushes)
+        return last_seen_tick[1-target] < 0 ? current.p[1-target].pos : current.p[target].seen_pos;
+    const auto& historical = delayed().p[target];
+    return is_enemy_visible(1-target,delayed(),history_now()) ? historical.pos : historical.seen_pos;
 }
 
 TrailPoint Game::four_seconds_ago(int seat) const {
@@ -278,7 +326,8 @@ void Game::conceal(int seat, double t) {
     p.stealth = !p.dash && smoke && (p.pos-smoke->pos).norm2() <= smoke->radius*smoke->radius ? smoke->end : 0.;
 }
 
-void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const {
+void Game::mask(int i, const Frame& frame, bool* out, double enemy_time) const {
+    const auto& other = frame.p[1-i];
     std::fill_n(out,num_cmds,false);
     out[NOOP] = true;
     const auto& p = current.p[i];
@@ -295,8 +344,8 @@ void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const
     const auto& live_enemy = current.p[1-i];
     ChampionId opposing_kit = config(1-i).champion;
     bool immediate_phase = opposing_kit == ChampionId::Ekko || opposing_kit == ChampionId::Zed;
-    bool targetable = ready(other.untargetable,enemy_time) && visible(1-i,other,enemy_time)
-        && visible(1-i,live_enemy,t) && (!immediate_phase || ready(live_enemy.untargetable,t));
+    bool targetable = ready(other.untargetable,enemy_time) && is_enemy_visible(i,frame,enemy_time)
+        && is_enemy_visible(i,current,t) && (!immediate_phase || ready(live_enemy.untargetable,t));
     bool rooted = p.root > t;
     double r = range(i,p,other,t,enemy_time), delta = (p.pos-other.pos).norm2();
     if (new_kit(kit)) {
@@ -310,7 +359,7 @@ void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const
         out[ATTACK] = targetable && !p.dash && p.wall_hang <= t && p.aa_windup == 0 && ready(p.aa_ready,t) && delta <= r*r;
         if (mage_kit(kit.champion) || assassin_kit(kit.champion)) {
             for (int cmd = Q; cmd <= R; ++cmd) {
-                out[cmd] = mage_kit(kit.champion) ? mage_legal(i,cmd,other,t) : assassin_legal(i,cmd,other,t,enemy_time);
+                out[cmd] = mage_kit(kit.champion) ? mage_legal(i,cmd,frame,t) : assassin_legal(i,cmd,other,t,targetable);
                 if (rooted && kit.champion == ChampionId::Ekko && (cmd == E || cmd == R)) out[cmd] = false;
             }
             if (kit.champion == ChampionId::Syndra) out[R] &= targetable;
@@ -355,7 +404,7 @@ void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const
 }
 Vec Game::delayed_axis(int i) const {
     const auto& p = current.p[i];
-    Vec delta = known_position(1-i,delayed().p[1-i],history_now())-p.pos;
+    Vec delta = known_position(1-i)-p.pos;
     return delta.norm2() > eps ? delta.unit() : p.face;
 }
 
@@ -457,7 +506,7 @@ bool Game::threatened(int i, double t) const {
     return enemy.cast == Q && (new_kit(other) ? d.norm() <= other.abilities[0].range :
         q_hit(other,enemy.q_stage,{d.dot(enemy.cast_dir),enemy.cast_dir.cross(d)},config(i).body) != 0);
 }
-void Game::start_attack(int i, double t) {
+void Game::start_attack(int i, double t, Vec target) {
     auto& p = current.p[i];
     const auto& kit = config(i);
     double rate = attack_speed(i,p,t);
@@ -472,9 +521,10 @@ void Game::start_attack(int i, double t) {
         p.cast = W; p.cast_start = t; p.cast_end = p.aa_windup;
     }
     if (kit.champion == ChampionId::Akali) p.reveal_end = t+1.;
-    p.face = (current.p[1-i].pos-p.pos).unit();
+    reveal_bush_cast(i,t);
+    p.face = (target-p.pos).unit();
 }
-void Game::cast(int i, const Action& a, double t, const Mask& legal) {
+void Game::cast(int i, const Action& a, double t, const Mask& legal, Vec attack_target) {
     auto& p = current.p[i];
     const auto& c = config(i);
     p.last_cmd = a.cmd == CHASE || a.cmd == ATTACK_MOVE ? ATTACK : a.cmd == STOP ? NOOP : a.cmd;
@@ -483,6 +533,7 @@ void Game::cast(int i, const Action& a, double t, const Mask& legal) {
     if (a.cmd == NOOP) return;
     if (a.cmd < STOP && !legal[a.cmd]) return;
     if (a.cmd >= STOP && !legal[MOVE]) return;
+
     bool changes_book = c.champion == ChampionId::Hwei
         && (p.hwei_book == 0 ? a.cmd >= Q && a.cmd <= E : a.cmd == R);
     if (a.cmd != ATTACK && a.cmd != CHASE && a.cmd != ATTACK_MOVE && !changes_book
@@ -499,7 +550,7 @@ void Game::cast(int i, const Action& a, double t, const Mask& legal) {
     }
     if (a.cmd == ATTACK) {
         p.motion = NOOP;
-        start_attack(i,t);
+        start_attack(i,t,attack_target);
     } else if (a.cmd == FLASH || (a.cmd == E && !new_kit(c))) {
         double d = a.cmd == E ? std::clamp(a.distance,c.e_min,c.e_max) : std::clamp(a.distance,0.,c.f_max);
         Vec target = clamp(i,p.pos+a.dir*d);
@@ -530,6 +581,7 @@ void Game::cast(int i, const Action& a, double t, const Mask& legal) {
         else if (assassin_kit(c.champion)) cast_assassin(i,a,t);
         else cast_kit(i,a,t);
     } else {
+        if (a.cmd == Q || a.cmd == W) reveal_bush_cast(i,t);
         p.cast = a.cmd;
         p.cast_start = t;
         p.cast_dir = a.dir;
@@ -687,8 +739,17 @@ void Game::advance(const std::array<Action,2>& actions, int ticks, std::array<bo
     if (visual) visual->events.clear();
     double t = now();
     std::array<Mask,2> legal;
-    for (int i = 0; i < 2; ++i) mask(i,current.p[1-i],legal[i].data(),t);
-    for (int i = 0; i < 2; ++i) if (apply[i]) cast(i,actions[i],t,legal[i]);
+    for (int i = 0; i < 2; ++i) mask(i,current,legal[i].data(),t);
+    const std::array<Vec,2> targets{current.p[1].pos,current.p[0].pos};
+    if (c.enable_bushes) {
+        for (int i = 0; i < 2; ++i) {
+            if (actions[i].cmd == CHASE) apply[i] &= is_enemy_visible(i,current,t);
+            if (actions[i].cmd == ATTACK) legal[i][ATTACK] &= is_enemy_visible(i,delayed(),history_now());
+        }
+    }
+    for (int i = 0; i < 2; ++i) if (apply[i]) {
+        cast(i,actions[i],t,legal[i],c.enable_bushes ? targets[i] : current.p[1-i].pos);
+    }
     tick();
     continue_ticks(ticks-1);
 }
@@ -894,7 +955,7 @@ void Game::resolve_kit(int i, Combat& combat) {
     if (p.dash_skill == SpiritRush && !p.dash) {
         p.dash_skill = OrdinaryDash;
         const auto& r = c.abilities[3];
-        if (targetable && visible(1-i,b,t) && distance <= r.radius) {
+        if (targetable && is_enemy_visible(i,current,t) && distance <= r.radius) {
             auto bolt = r;
             bolt.range = r.radius; bolt.radius = 22;
             shot(MissileKind::AhriR,bolt,r.damage,true);
@@ -912,7 +973,7 @@ void Game::resolve_kit(int i, Combat& combat) {
         if (p.aa_boost_end <= t) p.aa_boost = Plain;
         bool uncancellable = uncancellable_windup(p);
         double range = this->range(i,p,b,t,t)+c.aa_leash;
-        bool connected = targetable && visible(1-i,b,t) && (uncancellable || distance <= range);
+        bool connected = targetable && is_enemy_visible(i,current,t) && (uncancellable || distance <= range);
         if (visual) visual->swings[i] = {p.face,b.pos,t,t+.32,p.aa_empowered,connected};
         if (!connected) {
             p.aa_ready = t;
@@ -1105,7 +1166,7 @@ void Game::resolve_projectiles(int i, Combat& combat) {
             bool prioritized = p.extra_end > t;
             bool armed = prioritized ? ready(shot.activate,t) : ready(shot.origin_t+.40,t);
             double acquire_range = prioritized ? std::max(w.range,w.bonus_range) : w.range;
-            if (!armed || !combat.targetable(1-i) || !visible(1-i,b,t) ||
+            if (!armed || !combat.targetable(1-i) || !is_enemy_visible(i,current,t) ||
                 (b.pos-p.pos).norm() > acquire_range)
                 continue;
             shot.tracking = true;
@@ -1247,6 +1308,8 @@ void Game::tick() {
     ++clock.tick;
     double t = now(), before = t-c.dt();
     std::array<Vec,2> old{current.p[0].pos,current.p[1].pos};
+    const std::array<bool,2> seen_before{c.enable_bushes && is_enemy_visible(0,current,before),
+                                         c.enable_bushes && is_enemy_visible(1,current,before)};
     Combat combat{*this,t,old};
     std::array<bool,2> target_dash_arrival{};
     for (int i = 0; i < 2; ++i) {
@@ -1307,14 +1370,16 @@ void Game::tick() {
             if (p.dash_skill == TargetedDash && !p.dash) target_dash_arrival[i] = true;
         } else if ((p.cast == NOOP || (!new_kit(kit) && p.cast == R) || mobile_cast(kit,p)) &&
                    p.aa_windup == 0 && p.motion != NOOP && p.wall_hang <= before) {
-            bool seen = visible(1-i,b,before);
+            bool seen = c.enable_bushes ? seen_before[i] : is_enemy_visible(i,current,before);
+            if (c.enable_bushes && !seen && p.motion == CHASE) p.motion = NOOP;
             Vec target = p.motion == CHASE ? (seen ? old[1-i] : b.seen_pos) : p.goal;
             Vec d = target-p.pos;
             double step = ms(i,p,before)*c.dt();
             bool seeks_attack = p.motion == CHASE || p.motion == ATTACK_MOVE;
             if (seeks_attack && seen && ready(b.untargetable,before) && (old[1-i]-p.pos).norm() <= range(i,p,b,before,before)) {
-                if (p.cast == NOOP && ready(p.aa_ready,before)) start_attack(i,before);
+                if (p.cast == NOOP && ready(p.aa_ready,before)) start_attack(i,before,c.enable_bushes ? old[1-i] : b.pos);
             } else {
+                if (p.motion == NOOP) d = {};
                 if (p.motion == MOVE) d = p.move*step;
                 if (d.norm2() > eps) p.face = d.unit();
                 p.pos = clamp(i,p.pos+(d.norm2() > step*step ? p.face*step : d));
@@ -1365,7 +1430,7 @@ void Game::tick() {
         || (config(1).champion == ChampionId::Camille && b.cast == W)
         || a.dash || b.dash || target_dash_arrival[0] || target_dash_arrival[1]
         || a.untargetable > t || b.untargetable > t || a.wall_hang > t || b.wall_hang > t
-        || !visible(0,a,t) || !visible(1,b,t);
+        || !is_enemy_visible(1,current,t) || !is_enemy_visible(0,current,t);
     // Aatrox mirror retains its existing collision behavior even during an E dash.
     if (!new_kit(config(0)) && !new_kit(config(1))) phased = a.r_end > t || b.r_end > t;
     double separation_limit = config(0).pathing+config(1).pathing;
@@ -1413,6 +1478,14 @@ void Game::tick() {
         p.velocity = (p.pos-old[i])*c.hz;
     }
     for (int i = 0; i < 2; ++i) {
+        auto& fighter = current.p[i];
+        if (c.enable_bushes && !is_enemy_visible(i,current,t)) {
+            if (fighter.aa_windup > 0) {
+                fighter.aa_windup = 0;
+                fighter.aa_ready = t;
+            }
+            if (fighter.motion == CHASE) fighter.motion = NOOP;
+        }
         if (new_kit(config(i))) {
             resolve_projectiles(i,combat);
             resolve_kit(i,combat);
@@ -1468,7 +1541,7 @@ void Game::tick() {
             p.aa_windup = 0;
             double r = c.aa_range + (p.aa_empowered ? c.p_range : 0) + c.aa_leash
                 + (c.body == enemy.body ? c.body*((p.r_end > t ? c.r_size : 1.)+(other.r_end > t ? enemy.r_size : 1.)) : body(i,p,t)+body(1-i,other,t));
-            bool connected = combat.targetable(1-i) && visible(1-i,other,t) && (other.pos-p.pos).norm2() <= r*r;
+            bool connected = combat.targetable(1-i) && is_enemy_visible(i,current,t) && (other.pos-p.pos).norm2() <= r*r;
             if (visual) visual->swings[i] = {p.face,other.pos,t,t+.32,p.aa_empowered,connected};
             if (!connected) {
                 p.aa_ready = t;
@@ -1568,7 +1641,7 @@ void Game::tick() {
             p.hp = std::min(max_hp,p.hp+combat.heal[i]+kit.hp5*c.dt()/5);
         }
         conceal(i,t);
-        if (visible(i,p,t)) p.seen_pos = p.pos;
+        if (!c.enable_bushes && is_enemy_visible(1-i,current,t)) p.seen_pos = p.pos;
         if (kit.champion == ChampionId::Ekko) {
             recent_trail[i][clock.tick%(rewind_ticks+1)] = {p.pos,p.hp,p.damage_taken};
             const auto echo = four_seconds_ago(i);
@@ -1590,6 +1663,7 @@ void Game::tick() {
         clock.score = h0 == h1 ? .5 : h0 > h1 ? 1. : 0.;
     }
     history[clock.tick%history.size()] = current;
+    if (c.enable_bushes) update_bush_memory();
 }
 
 namespace {
@@ -1611,13 +1685,13 @@ void Game::observe(int i, bool mirror, Observation out) const {
     const auto& past = privileged ? current : delayed();
     const auto& p = current.p[i];
     const auto& b = past.p[1-i];
-    const auto& delayed_enemy = delayed().p[1-i];
     const auto& live_enemy = current.p[1-i];
     double t = now(), delayed_time = history_now(), old = privileged ? t : delayed_time;
     double sign = mirror ? -1. : 1.;
-    bool actor_seen = visible(1-i,delayed_enemy,delayed_time) && visible(1-i,live_enemy,t);
+    bool live_seen = is_enemy_visible(i,current,t);
+    bool actor_seen = live_seen && is_enemy_visible(i,delayed(),delayed_time);
     bool enemy_seen = privileged || actor_seen;
-    Vec known = known_position(1-i,delayed_enemy,delayed_time);
+    Vec known = known_position(1-i);
     Vec actor_x = delayed_axis(i);
     Vec delta = (privileged ? b.pos : known)-p.pos;
     Vec x = privileged && delta.norm2() > eps ? delta.unit() : privileged ? p.face : actor_x;
@@ -1634,6 +1708,16 @@ void Game::observe(int i, bool mirror, Observation out) const {
         (c.radius-config(i).body-p.pos.norm())/c.radius,rem(c.limit,t)/c.limit,t-old,
         own_range/c.radius,enemy_seen ? range(1-i,b,p,old,t)/c.radius : 0.,
         movement.x,movement.y,goal.x,goal.y,p.aa_empowered && p.aa_windup > t,last.x,last.y*sign,last_dist);
+    if (c.enable_bushes) {
+        const auto bushes = lane_bushes(c.radius);
+        Vec first = project(bushes[0].center-p.pos,c.radius), second = project(bushes[1].center-p.pos,c.radius);
+        // Unlabelled terrain must have the same order after seat rotation or mirror augmentation.
+        if (std::tie(first.x,first.y) > std::tie(second.x,second.y)) std::swap(first,second);
+        Vec seen = last_seen_tick[i] < 0 ? Vec{} : project(current.p[1-i].seen_pos,c.radius);
+        double age = last_seen_tick[i] < 0 ? 1. : std::min(1.,(clock.tick-last_seen_tick[i])/(c.hz*c.limit));
+        write_features<vision_fields.size()>(out.global_feat+global_fields.size(),
+            live_seen,seen.x,seen.y,age,bush_at(p.pos)>=0,first.x,first.y,second.x,second.y,bushes[0].radius/c.radius);
+    }
     out.global_cats[0] = p.last_cmd;
 
     auto fighter = [&](int side, const Fighter& f, double time, bool seen) {
@@ -1647,7 +1731,7 @@ void Game::observe(int i, bool mirror, Observation out) const {
         if (!seen) {
             std::fill_n(feat,fighter_fields.size(),0.f);
             std::fill(cats+2,cats+fighter_categories.size(),0);
-            feat[0] = float(f.hp/max_hp);
+            if (!c.enable_bushes) feat[0] = float(f.hp/max_hp);
             return;
         }
         cats[2] = f.cast;
@@ -1655,7 +1739,7 @@ void Game::observe(int i, bool mirror, Observation out) const {
         cats[4] = f.form;
         cats[5] = f.hwei_book;
         cats[6] = f.mark_end > time ? int(f.mark_kind) : 0;
-        cats[7] = side ? true : visible(seat,f,time);
+        cats[7] = side || c.enable_bushes || is_enemy_visible(1-seat,current,time);
         Vec vel = project(f.velocity,kit.speed), face = project(f.face);
         Vec aim = project(f.cast ? f.cast_dir : Vec{});
         Vec dash = project(f.dash ? f.dash_goal-f.pos : Vec{},c.radius);
@@ -1754,7 +1838,7 @@ void Game::observe(int i, bool mirror, Observation out) const {
         cats[2] = e.owner;
     }
 
-    mask(i,b,out.legal_cmd,old);
+    mask(i,past,out.legal_cmd,old);
     for (int cmd = 0; cmd < num_cmds; ++cmd) {
         const auto params = parameters(i,cmd,t);
         out.uses_dir[cmd] = params.direction;
@@ -1762,12 +1846,13 @@ void Game::observe(int i, bool mirror, Observation out) const {
     }
     if (privileged) {
         Vec residual = (live_enemy.pos-known)*(1./300);
-        double rx = std::clamp(actor_x.dot(residual),-2.,2.);
-        double ry = std::clamp(actor_x.cross(residual)*sign,-2.,2.);
+        double dx = actor_x.dot(residual), dy = actor_x.cross(residual)*sign;
+        double rx = std::clamp(dx,-2.,2.), ry = std::clamp(dy,-2.,2.);
         Vec velocity = live_enemy.velocity*(1./config(1-i).speed);
         write_features<belief_fields.size()>(out.belief_target,rx,ry,actor_x.dot(velocity),actor_x.cross(velocity)*sign);
         out.belief_cast[0] = live_enemy.cast;
-        write_features<privileged_fields.size()>(out.privileged_feat,t-delayed_time,actor_seen,rx,ry,last.x,last.y*sign,last_dist);
+        write_features<privileged_fields.size()>(out.privileged_feat,t-delayed_time,actor_seen,
+            c.enable_bushes ? dx : rx,c.enable_bushes ? dy : ry,last.x,last.y*sign,last_dist);
     }
 }
 }

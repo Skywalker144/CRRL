@@ -3,7 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -55,6 +55,7 @@ struct Ability {
     double knockback = 0, mana_on_hit = 0, move_speed = 0, resists = 0, repeat_damage = 0;
 };
 struct Config {
+    bool enable_bushes = false;
     ChampionId champion = ChampionId::Aatrox;
     Resource resource_type = Resource::None;
     double resource_max = 0, resource_regen = 0, aa_missile_speed = 0, followup_range = 0, armor_penetration = 0;
@@ -76,6 +77,14 @@ struct Config {
     double dt() const { return 1/hz; }
     int tail_ticks() const { return std::max(1, int(std::ceil(std::min(tail_seconds, limit)*hz))); }
 };
+struct Bush {
+    Vec center;
+    double radius;
+};
+inline std::array<Bush,2> lane_bushes(double radius) {
+    return {Bush{{0, .52*radius}, .19*radius}, Bush{{0, -.52*radius}, .19*radius}};
+}
+
 struct Shape {
     std::array<Vec,4> poly{}, sweet_poly{};
     Vec center{};
@@ -214,6 +223,10 @@ constexpr std::array global_fields{
     "enemy_age", "own_attack_range", "enemy_attack_range", "move_dx", "move_dy", "move_x", "move_y",
     "aa_locked_passive", "last_dx", "last_dy", "last_dist"
 };
+constexpr std::array vision_fields{
+    "enemy_visible", "last_seen_x", "last_seen_y", "time_since_last_seen", "self_in_bush",
+    "bush1_x", "bush1_y", "bush2_x", "bush2_y", "bush_radius"
+};
 constexpr std::array global_categories{"last_cmd"};
 constexpr std::array fighter_fields{
     "hp", "vx", "vy", "face_x", "face_y", "cast_left", "cast_progress", "aim_x", "aim_y",
@@ -286,15 +299,20 @@ public:
     double hp_max(int seat, const Fighter& p, double t) const;
     double attack_speed(int seat, const Fighter& p, double t) const;
     double attack_range(int seat, const Fighter& p, double t) const;
-    bool visible(int seat, const Fighter& p, double t) const;
+    int bush_at(Vec pos) const;
+    bool is_enemy_visible(int observer, const Frame& frame, double t) const;
     TrailPoint four_seconds_ago(int seat) const;
     const Ability& ability(int seat, const Fighter& p, int cmd) const;
     std::array<Zone,zone_slots> zones(const Frame& frame, int seat, double t) const;
     const Frame& delayed() const { return history[(std::max(0, clock.tick-c.delay_ticks))%history.size()]; }
-    const Visuals& visual_state() const { return *visual; }
+    const Visuals& visual_state() const {
+        static const Visuals empty{};
+        return visual ? *visual : empty;
+    }
     const Config& c;
     Frame current{};
     Clock clock{};
+    std::array<int,2> last_seen_tick{}; // Indexed by observer. -1 means never observed.
     Stats stats{};
     SeatStats seat_stats{};
     std::vector<Frame> history;
@@ -306,29 +324,31 @@ private:
         ++seat_stats[seat][seat_metric];
     }
     std::array<const Config*,2> seats;
-    std::unique_ptr<Visuals> visual;
+    std::optional<Visuals> visual;
     double random();
     Vec clamp(int seat, Vec pos) const;
-    Vec known_position(int seat, const Fighter& historical, double time) const;
+    void update_bush_memory();
+    void reveal_bush_cast(int seat, double t);
+    Vec known_position(int target) const;
     struct Parameters { bool direction; std::array<double,num_dists> distances{}; };
     Parameters parameters(int seat, int cmd, double time) const;
     Vec delayed_axis(int seat) const;
-    void mask(int seat, const Fighter& other, bool* out, double enemy_time) const;
-    void cast(int i, const Action& a, double t, const Mask& legal);
+    void mask(int seat, const Frame& frame, bool* out, double enemy_time) const;
+    void cast(int i, const Action& a, double t, const Mask& legal, Vec attack_target);
     void tick();
-    void start_attack(int i, double t);
+    void start_attack(int i, double t, Vec target);
     bool threatened(int i, double t) const;
     void cast_kit(int seat, const Action& action, double t);
     struct Combat;
     void resolve_kit(int seat, Combat& combat);
     void resolve_projectiles(int seat, Combat& combat);
-    bool mage_legal(int seat, int command, const Fighter& opponent, double t) const;
+    bool mage_legal(int seat, int command, const Frame& frame, double t) const;
     void cast_mage(int seat, const Action& action, double t);
     void resolve_mage(int seat, Combat& combat);
     void mage_basic(int seat, Combat& combat, double& magic);
     void mage_passive(int seat, Combat& combat, double& magic, int source);
     void resolve_mage_projectiles(int seat, Combat& combat);
-    bool assassin_legal(int seat, int command, const Fighter& opponent, double t, double enemy_time) const;
+    bool assassin_legal(int seat, int command, const Fighter& opponent, double t, bool targetable) const;
     void cast_assassin(int seat, const Action& action, double t);
     void resolve_assassin(int seat, Combat& combat);
     void resolve_assassin_projectiles(int seat, Combat& combat);
