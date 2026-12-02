@@ -2,7 +2,7 @@
 
 from importlib import import_module
 
-GAMES = ("lol", "cr")
+GAMES = ("lol", "cr", "lol_toplane")
 
 
 def get_adapter(game_name: str):
