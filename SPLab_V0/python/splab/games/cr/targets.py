@@ -3,6 +3,7 @@
 import numpy as np
 import torch
 from torch.nn import functional as F
+from ..base import to_device
 
 from .battle import AUX_HORIZONS
 from .catalog import CLASSIC_DECKS, mirror_deck
@@ -127,7 +128,7 @@ class LeagueTargets:
 
 def auxiliary(prediction, targets, index, mask, device, *, metrics=None):
     def get(key):
-        return torch.as_tensor(targets["aux_" + key][index], device=device)[mask]
+        return to_device(targets["aux_" + key][index], device)[mask]
 
     def mean(error, valid):
         return (error * valid).sum() / valid.sum().clamp_min(1)
