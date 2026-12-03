@@ -22,7 +22,7 @@ def test_calibrated_profiles():
     cr, _ = load_profile("configs/cr_xbow_emagnet")
     recipes = (
         (lol, dict(timeout_value=0.0, kill_time_bonus=0.05),
-         dict(surrogate="ripo_factored", magnet_mode="emagnet_rev", exploration="entropy_barrier",
+         dict(surrogate="ripo_factored", ripo_delta=0.02, magnet_mode="emagnet_rev", exploration="entropy_barrier",
               prior_mode="game_default", league_mode="stratified_pfsp",
               magnet_head_scales=(1.0, 0.2, 0.27), magnet_warmup_uniform=True),
          dict(kl_target=0.0, kl_target_low=0.002, kl_target_high=0.012, kl_lr_up=1.03,
@@ -32,10 +32,11 @@ def test_calibrated_profiles():
               prior_mode="game_default", league_mode="stratified_pfsp", ripo_epsilon_max=1.5,
               magnet_alpha=0.02, magnet_warmup=150, prior_decay_updates=800,
               historical_ratio=0.35, active_opponents=4, pfsp_epsilon=0.05),
-         dict(lr=0.00006, lr_schedule="cosine", lr_decay_updates=2000, lr_floor=0.3,
+         dict(lr=0.00006, lr_schedule="cosine", lr_decay_updates=450, lr_floor=0.28,
               kl_target=0.0, kl_target_low=0.009, kl_target_high=0.0, kl_lr_up=1.03,
               kl_lr_down=0.95, lr_scale_min=0.4, lr_scale_max=1.25, kl_limit=0.025,
-              anchor_beta=0.03, shape_weight=0.20, shape_gamma=0.998, shape_hold_updates=100,
+              anchor_beta=0.03, auxiliary_weight=1.0, event_lambdas=(0.997, 0.93),
+              shape_weight=0.20, shape_gamma=0.998, shape_hold_updates=100,
               shape_decay_updates=300, epochs=2, minibatch=512, ema_warmup=True)),
     )
     for cfg, env, selfplay, train in recipes:
