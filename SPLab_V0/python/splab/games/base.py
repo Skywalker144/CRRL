@@ -40,34 +40,39 @@ class RolloutFrames(tuple):
             return result
         return pack("public"), pack("private")
 
+    @cached_property
+    def padded_columns(self):
+        return {}
+
+    def padded_column(self, key, column, axis):
+        cache_key = (key, id(column), axis)
+        if cache_key not in self.padded_columns:
+            widths = np.array([v.shape[axis] for v in column], dtype=np.intp)
+            shape = list(column[0].shape)
+            shape[axis] = int(widths.max())
+            values = np.zeros((len(column), *shape), dtype=column[0].dtype)
+            index = [slice(None)] * len(shape)
+            for dst, src, width in zip(values, column, widths, strict=True):
+                index[axis] = slice(width)
+                dst[tuple(index)] = src
+            self.padded_columns[cache_key] = values, widths
+        return self.padded_columns[cache_key]
+
 
 def frame_rows(frames, times, seats, device, *, padded=None):
     """Gather in minibatch order and pad ragged fields to the selected frames' maximum."""
     if not isinstance(frames, RolloutFrames):
         frames = RolloutFrames(frames)
-    groups = None
-
     def gather(key, column):
-        nonlocal groups
         if isinstance(column, np.ndarray):
             return torch.as_tensor(column[times, seats], device=device)
         if padded is None or key != padded[0]:
             raise ValueError(f"Inconsistent rollout shapes for fixed-width field {key}")
         axis = padded[1]
-        if groups is None:
-            flat_times, flat_seats = times.ravel(), seats.ravel()
-            order = np.argsort(flat_times, kind="stable")
-            starts = np.flatnonzero(np.diff(flat_times[order])) + 1
-            groups = [(flat_times[part[0]], part, flat_seats[part]) for part in np.split(order, starts)]
-        tail = list(column[0].shape[1:])
-        tail[axis - 1] = max(column[t].shape[axis] for t, _, _ in groups)
-        out = np.zeros((times.size, *tail), dtype=column[0].dtype)
-        destination = [slice(None)] * len(tail)
-        for t, positions, rows in groups:
-            source = column[t]
-            destination[axis - 1] = slice(source.shape[axis])
-            out[(positions, *destination)] = source[rows]
-        return torch.as_tensor(out.reshape(*times.shape, *tail), device=device)
+        values, widths = frames.padded_column(key, column, axis)
+        index = [times, seats, *([slice(None)] * (values.ndim - 2))]
+        index[axis + 1] = slice(int(widths[times].max()))
+        return torch.as_tensor(values[tuple(index)], device=device)
 
     public, private = frames.columns
     return ({key: gather(key, column) for key, column in public.items()},
@@ -120,6 +125,7 @@ class RolloutBatch:
     command_targets: np.ndarray | None = None
     init_hidden: Tensor | None = None
     init_critic: Tensor | None = None
+    selectable: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
