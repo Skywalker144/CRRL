@@ -35,6 +35,8 @@ ENTITY = (
 )
 EVENT = ("card", "ticks", "x", "y", "flags", "point_ticks", "kind")
 MAX_EVENTS = 384
+DECISION_TICKS = 5
+DECISION_SECONDS = DECISION_TICKS / 20
 HP = tuple(f"{side}_{tower}_hp" for side in ("own", "enemy") for tower in ("king", "left", "right"))
 BASE = (
     "tick",
@@ -81,7 +83,7 @@ class Arena:
             install=str(runtime.install),
             tables=str(runtime.tables),
             config=LadderConfig(
-                decision_ticks=5,
+                decision_ticks=DECISION_TICKS,
                 level=11,
                 tower_level=11,
                 arena="Arena_L1",
