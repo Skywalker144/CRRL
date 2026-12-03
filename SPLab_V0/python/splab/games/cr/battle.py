@@ -10,6 +10,7 @@ from torch.utils.checkpoint import checkpoint
 from ...core.action_space import masked_logs
 
 AUX_HORIZONS = (20, 60, 120)
+MAX_ENTITY_TOKENS = 48
 
 
 class CommandCritic(nn.Module):
@@ -258,7 +259,7 @@ class BattleNet(nn.Module):
         c = self.embed(cards.long())
         sc = z["scalars"].float()
         h = self.history(z["events"], z["count"].long(), sc[:, 0] * 6200)
-        mask = (((z["mask"].long()[:, :, None] >> self.bits) & 1) != 0).reshape(b, 4, 576)
+        mask = (((z["mask"][:, :, None] >> self.bits.to(torch.uint8)) & 1) != 0).reshape(b, 4, 576)
         legal = mask.any(-1)
         hand_data = torch.stack((sc[:, 16:20], sc[:, 20:24], legal.float()), -1)
         hand = self.hand(torch.cat((c[:, :4], hand_data), -1)) + self.hand_slot
@@ -273,19 +274,21 @@ class BattleNet(nn.Module):
         # Select visible troop and building tokens before transient effects.
         units = (e[:, :, 1] == 1) | (e[:, :, 1] == 2)
         rank = ((~valid).int() * 2 + (~units).int()) * e.shape[1] + torch.arange(e.shape[1], device=e.device)
-        ids = rank.topk(48, largest=False).indices
+        entity_slots = min(MAX_ENTITY_TOKENS, e.shape[1])
+        ids = rank.topk(entity_slots, largest=False).indices
         entity_tokens = self.unit_token(obs.gather(1, ids[..., None].expand(-1, -1, obs.shape[-1])))
         tokens = torch.cat((entity_tokens, context), 1)
         visible = torch.cat((valid.gather(1, ids), valid.new_ones(b, context.shape[1])), 1)[:, None, None, :]
         # Recompute the attention blocks for large learner batches. These blocks have
         # no stochastic layers or running buffers, so their recomputation consumes no RNG.
-        large_batch = tokens.is_cuda and torch.is_grad_enabled() and tokens.numel() >= 2**24
+        full_size = b * (MAX_ENTITY_TOKENS + context.shape[1]) * self.width
+        large_batch = tokens.is_cuda and torch.is_grad_enabled() and full_size >= 2**24
         for block in self.blocks[:-1]:
             if large_batch:
                 tokens = checkpoint(block, tokens, visible, use_reentrant=False, preserve_rng_state=False)
             else:
                 tokens = block(tokens, visible)
-        entities, tokens = self.blocks[-1](tokens).split((48, context.shape[1]), dim=1)
+        entities, tokens = self.blocks[-1](tokens).split((entity_slots, context.shape[1]), dim=1)
         keys = self.spatial_keys(local, tokens, entities, cell.gather(1, ids), valid.gather(1, ids))
         slots, meta = tokens[:, -6:-2], tokens[:, -1]
         query = self.query(slots)
