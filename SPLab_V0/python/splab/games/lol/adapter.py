@@ -9,7 +9,7 @@ from torch.nn import functional as F
 from ...config import Config
 from ...core.action_space import categorical_entropy, chosen, row
 from ...core.sm_search import SMRegretSearch
-from ..base import Observation, PolicyOutput, Prediction, Transition, frame_rows
+from ..base import Observation, PolicyOutput, Prediction, Transition, frame_rows, to_device
 from .arena import (ACTION_FIELDS, ENCODER_FIELDS, FIELDS, METRICS, NUM_DISTS, Batch, Cmd, entity_limit,
                     load_champion, trim_entities)
 from .bots import BOTS, actions
@@ -29,17 +29,16 @@ class ArenaSession:
         self._next = None
 
     def fields(self, observation, keys):
-        return {k: np.ascontiguousarray(v).reshape(self.games * 2, *v.shape[2:])
-                for k, v in trim_entities(observation, self.adapter.entities).items() if k in keys}
+        return {k: v.reshape(self.games * 2, *v.shape[2:]) for k, v in observation.items() if k in keys}
 
     def observe(self, *, training=False):
-        native = self.native.observe() if self._next is None else self._next
+        native = self.native.observe(self.adapter.entities) if self._next is None else self._next
         self._next = None
         public = self.fields(native, (*ENCODER_FIELDS, *ACTION_FIELDS))
         private = {}
         if self.training and training and (self.adapter.config.network.privileged_critic
                                            or self.adapter.config.train.auxiliary_weight):
-            private = self.fields(self.native.observe_privileged(),
+            private = self.fields(self.native.observe_privileged(self.adapter.entities),
                                   (*ENCODER_FIELDS, "privileged_feat", "belief_target", "belief_cast"))
         return Observation(public, private)
 
@@ -49,7 +48,7 @@ class ArenaSession:
             done &= live_games
         self.turn += 1
         if self.capture_aux:
-            self._next = self.native.observe()
+            self._next = self.native.observe(self.adapter.entities)
             post = self._next["fighter_feat"][:, :, 0, FIELDS["fighter_feat"]["hp"]]
             hp = post[:, 0] - post[:, 1]
             hp[done] = stats[done, METRICS.index("hp_diff")]
@@ -281,7 +280,7 @@ class Adapter:
         v = F.smooth_l1_loss(velocity[mask], target[..., 2:])
         label = private["belief_cast"].reshape(cast.shape[:-1])[mask].long()
         belief = p + v + F.cross_entropy(cast[mask], label)
-        hp_target, valid = (torch.as_tensor(v[index], device=self.device)[mask]
+        hp_target, valid = (to_device(v[index], self.device)[mask]
                             for v in (targets["hp"], targets["hp_valid"]))
         hp_loss = (hp[mask] - hp_target).square()
         hp_term = 0.5 * (hp_loss[:, 0].mean() + (hp_loss[:, 1] * valid).sum() / valid.sum().clamp_min(1))
