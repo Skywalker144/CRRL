@@ -11,22 +11,22 @@
       "imports": {
         "three": "/static/vendor/build/three.module.min.js",
         "three/addons/": "/static/vendor/examples/jsm/",
-        "/static/animation.js": "/static/animation.js?v=lol4",
-        "/static/arena.js": "/static/arena.js?v=lol4",
-        "/static/camera.js": "/static/camera.js?v=lol4",
-        "/static/effects.js": "/static/effects.js?v=lol4",
-        "/static/fighter.js": "/static/fighter.js?v=lol4",
-        "/static/overlay.js": "/static/overlay.js?v=lol4",
-        "/static/scene.js": "/static/scene.js?v=lol4",
-        "/static/world-effects.js": "/static/world-effects.js?v=lol4",
-        "/static/champions/ability-icons.js": "/static/champions/ability-icons.js?v=lol4",
-        "/static/champions/rig.js": "/static/champions/rig.js?v=lol4",
-        "/static/champions/hwei.js": "/static/champions/hwei.js?v=lol4"
+        "/static/animation.js": "/static/animation.js?v=lol5",
+        "/static/arena.js": "/static/arena.js?v=lol5",
+        "/static/camera.js": "/static/camera.js?v=lol5",
+        "/static/effects.js": "/static/effects.js?v=lol5",
+        "/static/fighter.js": "/static/fighter.js?v=lol5",
+        "/static/overlay.js": "/static/overlay.js?v=lol5",
+        "/static/scene.js": "/static/scene.js?v=lol5",
+        "/static/world-effects.js": "/static/world-effects.js?v=lol5",
+        "/static/champions/ability-icons.js": "/static/champions/ability-icons.js?v=lol5",
+        "/static/champions/rig.js": "/static/champions/rig.js?v=lol5",
+        "/static/champions/hwei.js": "/static/champions/hwei.js?v=lol5"
       }
     }
   </script>
   <title>环形竞技场 · 单挑对决</title>
-  <link rel="stylesheet" href="/static/style.css?v=lol4">
+  <link rel="stylesheet" href="/static/style.css?v=lol5">
 </head>
 <body>
   <header>
@@ -53,7 +53,21 @@
           <canvas id="arena" aria-label="对局地图" tabindex="0"></canvas>
           <canvas id="arenaOverlay" aria-hidden="true"></canvas>
           <div id="startupNotice" class="result" role="status">正在加载竞技场…</div>
-          <div id="result" class="result" hidden></div>
+          <div id="readyOverlay" class="ready-overlay" role="status" aria-live="polite" hidden>
+            <div class="ready-card">
+              <div id="readyTitle" class="ready-title">准备就绪</div>
+              <div id="readyCountdown" class="ready-countdown" hidden>1.0</div>
+              <p id="readyHint" class="ready-hint">按任意键或点击场地开始（1 秒倒计时）</p>
+              <div id="readyBar" class="ready-bar" hidden><span id="readyBarFill"></span></div>
+            </div>
+          </div>
+          <div id="result" class="result" hidden>
+            <div id="resultText"></div>
+            <div id="resultActions" class="result-actions" hidden>
+              <button id="rematch" class="small primary">再来一局</button>
+              <button id="resultSave" class="small">保存回放</button>
+            </div>
+          </div>
           <div id="webglNotice" class="result" role="status" hidden>此浏览器未启用 WebGL 2</div>
           <div class="camera" id="replayCamera" hidden>
             <button id="focus" class="small active" aria-pressed="true">跟随</button>
@@ -126,6 +140,7 @@
             <label>策略<select id="temperature"><option value=".7">采样 · 0.7</option><option value="0">贪心</option><option value="1">采样 · 1.0</option></select></label>
             <label>速度<select id="speed"><option value="1">1.0×</option><option value=".5">0.5×</option></select></label>
           </div>
+          <label class="check"><input id="autoFullscreen" type="checkbox" checked> 开局自动全屏</label>
           <button class="primary" id="start" disabled>开始对局</button>
           <button id="save" disabled>保存回放</button>
         </section>
@@ -154,7 +169,7 @@
   <!-- The WebGL URLs bypass unversioned resources cached by the 2D client. -->
   <script type="module" nonce="lolrl-three">
     const notice = document.getElementById("startupNotice");
-    import("/static/app.js?v=lol4").then(() => {
+    import("/static/app.js?v=lol5").then(() => {
       notice.hidden = true;
     }).catch(error => {
       notice.textContent = "竞技场加载失败，请刷新重试。";

@@ -2,6 +2,7 @@ import {Scene} from "./scene.js";
 import {drawChart} from "./chart.js";
 import {DEFAULT_DISTANCE,MAX_DISTANCE,MIN_DISTANCE,horizontalWidth} from "./camera.js";
 import {attackRangeDetails,targetsEnemy} from "./controls.js";
+import {minimapMetrics} from "./overlay.js";
 import {championAssets,championFor} from "./champions/registry.js";
 import {abilityIcon} from "./champions/ability-icons.js";
 import {subjects,subjectNames} from "./champions/hwei.js";
@@ -18,28 +19,73 @@ try {
 const labels = ["空闲","移动","普攻","Q","W","E","R","闪现"];
 const abilityTiles = [...document.querySelectorAll("[data-ability]")];
 const battle = $("battle");
+const COUNTDOWN_MS = 1000;
+const IGNORED_READY_CODES = new Set([
+  "ShiftLeft","ShiftRight","ControlLeft","ControlRight","AltLeft","AltRight",
+  "MetaLeft","MetaRight","CapsLock","Tab","NumLock","ScrollLock",
+]);
+const SKILL_CODES = {KeyQ:"q",KeyW:"w",KeyE:"e",KeyR:"r",KeyF:"flash",KeyS:"stop"};
 let mode = "live", camera = true, socket, pendingStart, state, replay, shown;
-let starting = false;
+let starting = false, readyPhase = "idle", countdownEnd = 0;
+let reconnectTimer = null, reconnectDelay = 1000;
 let liveFrames = [], frameIndex = 0, playing = false, playTime = 0, prevTime = 0;
 let cursor, marker, axes, cameraTime = 0;
-let attackAim = false, spaceHeld = false;
+let attackAim = false, spaceHeld = false, rightHeld = false, minimapDragging = false, pointerOverChrome = false;
+let lastMoveSent = 0, lastMoveMarker = 0;
 let liveDistance = DEFAULT_DISTANCE, liveZoom = DEFAULT_DISTANCE;
 let replayDistance = DEFAULT_DISTANCE, replayZoom = DEFAULT_DISTANCE;
 let liveReceived = 0, liveTime = 0, liveSpeed = 1;
 let hudId, hudAssets, hudConfig;
 let championList = [], opponentList = [];
-try { $("quickAttack").checked = localStorage.getItem("lolrl.quickAttack") === "true"; } catch {}
+try {
+  $("quickAttack").checked = localStorage.getItem("lolrl.quickAttack") === "true";
+  $("autoFullscreen").checked = localStorage.getItem("lolrl.autoFullscreen") !== "false";
+} catch {}
 const pct = (value) => typeof value === "number" ? `${Math.round(100*value)}%` : "–";
 const setNotice = (text) => { $("notice").textContent = text; };
-const active = () => mode === "live" && state && !state.done && socket?.readyState === WebSocket.OPEN;
+const liveSession = () => mode === "live" && state && !state.done && socket?.readyState === WebSocket.OPEN;
+const active = () => liveSession() && readyPhase === "idle";
 const full = () => document.fullscreenElement === battle || battle.classList.contains("immersive");
+
+function syncReadyOverlay(now = performance.now()) {
+  const overlay = $("readyOverlay");
+  const show = mode === "live" && readyPhase !== "idle" && state && !state.done;
+  overlay.hidden = !show;
+  if (!show) return;
+  if (readyPhase === "waiting") {
+    $("readyTitle").textContent = "准备就绪";
+    $("readyCountdown").hidden = true;
+    $("readyBar").hidden = true;
+    $("readyHint").textContent = "按任意键或点击场地开始（1 秒倒计时）";
+  } else {
+    const left = Math.max(0,countdownEnd-now);
+    $("readyTitle").textContent = "即将开战";
+    $("readyCountdown").hidden = false;
+    $("readyCountdown").textContent = (left/1000).toFixed(1);
+    $("readyBar").hidden = false;
+    $("readyBarFill").style.width = `${left/COUNTDOWN_MS*100}%`;
+    $("readyHint").textContent = "请就位，倒计时结束后立即开打";
+  }
+}
+
+function setReadyPhase(phase, now = performance.now()) {
+  readyPhase = phase;
+  if (phase === "countdown") countdownEnd = now + COUNTDOWN_MS;
+  if (phase !== "idle") {
+    rightHeld = false;
+    setAttackAim(false);
+  }
+  syncReadyOverlay(now);
+}
 
 function fullscreenChanged() {
   $("fullscreen").textContent = full() ? "退出全屏" : "全屏";
-  cursor = null;
   spaceHeld = false;
+  rightHeld = false;
+  minimapDragging = false;
   cameraStatus();
   setAttackAim(false);
+  if (mode === "live") $("arena").focus({preventScroll:true});
   draw();
 }
 
@@ -93,7 +139,9 @@ function options(select, entries, empty) {
 }
 
 function updateStartButton() {
-  $("start").disabled = !scene || starting || !$("opponent").value || !$("opponentChampion").value;
+  const disabled = !scene || starting || !$("opponent").value || !$("opponentChampion").value;
+  $("start").disabled = disabled;
+  $("rematch").disabled = disabled;
 }
 
 function fighterOptions(select, fighters) {
@@ -137,26 +185,38 @@ function send(data) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(data));
 }
 function connect() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (socket && socket.readyState <= WebSocket.OPEN) return;
   socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   socket.addEventListener("open", () => {
+    reconnectDelay = 1000;
     $("connection").textContent = "已连接";
     $("light").classList.add("connected");
     if (pendingStart) { send(pendingStart); pendingStart = null; }
   });
   socket.addEventListener("close", () => {
-    $("connection").textContent = "连接已断开";
+    $("connection").textContent = "连接已断开 · 重连中";
     $("light").classList.remove("connected");
     starting = false;
+    rightHeld = false;
+    minimapDragging = false;
+    setReadyPhase("idle");
     updateStartButton();
     $("save").disabled = true;
+    $("resultSave").disabled = true;
     setAttackAim(false);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, reconnectDelay);
+    reconnectDelay = Math.min(4000, reconnectDelay * 2);
   });
   socket.addEventListener("message", ({data}) => {
     const msg = JSON.parse(data);
     if (msg.type === "error") {
       setNotice(msg.message);
       starting = false;
+      setReadyPhase("idle");
       updateStartButton();
     } else if (msg.type === "start") {
       liveFrames = [msg.frame];
@@ -164,9 +224,12 @@ function connect() {
       liveReceived = performance.now();
       $("delay").textContent = `${msg.delay_ms} ms 延迟`;
       starting = false;
+      rightHeld = false;
+      minimapDragging = false;
       updateStartButton();
       $("start").textContent = "重新开局";
       $("save").disabled = Boolean(msg.frame.bushes);
+      $("resultSave").disabled = $("save").disabled;
       $("fullscreen").disabled = false;
       $("playerChampion").value = msg.frame.players[0].champion;
       $("opponentChampion").value = msg.frame.players[1].champion;
@@ -174,10 +237,20 @@ function connect() {
       scene?.centerOn(msg.frame.players[0].pos);
       setAttackAim(false);
       if (mode === "live") updateFrame(msg.frame);
+      setReadyPhase(msg.waiting ? "waiting" : "idle");
+      drawArena();
       $("arena").focus({preventScroll:true});
+    } else if (msg.type === "began") {
+      setReadyPhase("idle");
+      liveReceived = performance.now();
     } else if (msg.type === "frame") {
       liveFrames.push(msg.frame);
-      if (msg.frame.done) $("save").disabled = false;
+      if (msg.frame.done) {
+        $("save").disabled = false;
+        $("resultSave").disabled = false;
+        rightHeld = false;
+        setReadyPhase("idle");
+      }
       liveReceived = performance.now();
       if (mode === "live") {
         updateFrame(msg.frame);
@@ -192,6 +265,9 @@ function connect() {
 function switchMode(next) {
   setAttackAim(false);
   spaceHeld = false;
+  rightHeld = false;
+  minimapDragging = false;
+  pointerOverChrome = false;
   cursor = null;
   cameraStatus();
   mode = next;
@@ -210,6 +286,7 @@ function switchMode(next) {
   setNotice("");
   if (live) updateFrame(liveFrames.at(-1));
   else { seek(frameIndex); catalogue().catch((e)=>setNotice(e.message)); }
+  syncReadyOverlay();
   drawArena();
 }
 
@@ -482,9 +559,11 @@ function updateFrame(frame) {
     $("fighters").replaceChildren();
   }
   $("result").hidden = !frame?.done;
+  $("resultActions").hidden = !(mode === "live" && frame?.done);
   if (frame?.done) {
     const winner = frame.score === .5 ? "平局" : `${names?.[frame.score === 1 ? 0 : 1]}获胜`;
-    $("result").textContent = `${winner} · ${frame.kill ? "击杀结算" : "限时血量结算"}`;
+    $("resultText").textContent = `${winner} · ${frame.kill ? "击杀结算" : "限时血量结算"}`;
+    $("resultSave").disabled = $("save").disabled;
   }
   const ai = frame?.policy?.[1] || frame?.policy?.[0];
   $("intentValue").textContent = ai ? labels[ai.action[0]] : "–";
@@ -502,20 +581,43 @@ function updateFrame(frame) {
   }
   renderChart();
 }
+function fallbackAimPoint() {
+  const frame = shown ?? state;
+  const own = frame.players[0], enemy = frame.players[1];
+  if (enemy?.pos && enemy.visible !== false && enemy.hp > 0) return enemy.pos;
+  const face = own.face ?? [1,0];
+  return [own.pos[0]+face[0]*300,own.pos[1]+face[1]*300];
+}
 function issue(cmd, at) {
   if (!active()) return;
-  const [x,y] = at ?? (cursor && scene?.point(...cursor)) ?? state.players[0].pos;
+  const [x,y] = at ?? (cursor && scene?.point(...cursor)) ?? fallbackAimPoint();
   send({type:"input",cmd,x,y});
 }
-battle.addEventListener("pointermove",(e) => { cursor = [e.clientX,e.clientY]; });
-battle.addEventListener("pointerleave",() => { cursor = null; });
-function orderAtPointer(attackMove) {
-  const point = cursor && scene?.point(...cursor) || (shown ?? state).players[0].pos;
+function minimapWorldPoint(clientX, clientY, clampOutside = false) {
+  if (mode !== "live" || !state) return null;
+  const rect = $("arena").getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const bottom = full() ? ($("liveCamera").offsetHeight || 0) : 0;
+  const radius = state.radius ?? 1000;
+  const {x,y,size,scale} = minimapMetrics(rect.width,rect.height,radius,bottom);
+  const lx = clientX - rect.left - x, ly = clientY - rect.top - y;
+  if (!clampOutside && Math.hypot(lx,ly) > size) return null;
+  const wx = lx / scale, wz = ly / scale;
+  const dist = Math.hypot(wx,wz);
+  return dist > radius ? [wx*radius/dist,wz*radius/dist] : [wx,wz];
+}
+battle.addEventListener("pointermove",(e) => {
+  cursor = [e.clientX,e.clientY];
+  pointerOverChrome = Boolean(e.target?.closest?.(".matchbar, .live-dock, .fullscreen-button, .camera, .result"));
+});
+battle.addEventListener("pointerleave",() => { cursor = null; pointerOverChrome = false; });
+function orderAtPointer(attackMove, showMarker = true) {
+  const point = cursor && scene?.point(...cursor) || fallbackAimPoint();
   const other = (shown ?? state).players[1];
   const hit = targetsEnemy(point,other,attackMove);
   const cmd = hit ? "attack" : attackMove ? "attack_move" : "move";
   issue(cmd,point);
-  marker = {point:hit ? other.pos : point,kind:hit ? "target" : cmd,until:performance.now()+480};
+  if (showMarker) marker = {point:hit ? other.pos : point,kind:hit ? "target" : cmd,until:performance.now()+480};
   setAttackAim(false);
   drawArena();
 }
@@ -524,12 +626,49 @@ function aimClick(e,attackMove) {
   cursor = [e.clientX,e.clientY];
   orderAtPointer(attackMove);
 }
-$("arena").addEventListener("contextmenu",(e) => {
-  e.preventDefault();
-  if (active()) aimClick(e,false);
+$("arena").addEventListener("contextmenu",(e) => { e.preventDefault(); });
+$("arena").addEventListener("pointerdown",(e) => {
+  if (mode !== "live") return;
+  cursor = [e.clientX,e.clientY];
+  pointerOverChrome = false;
+  if (readyPhase === "waiting" && (e.button === 0 || e.button === 2)) {
+    e.preventDefault();
+    $("arena").focus({preventScroll:true});
+    setReadyPhase("countdown");
+    return;
+  }
+  if (e.button === 0) {
+    if (!attackAim) {
+      const target = minimapWorldPoint(e.clientX,e.clientY);
+      if (target) {
+        e.preventDefault();
+        minimapDragging = true;
+        spaceHeld = false;
+        cameraStatus();
+        scene?.centerOn(target);
+        drawArena();
+        return;
+      }
+    }
+    if (active() && attackAim) {
+      e.preventDefault();
+      aimClick(e,true);
+    }
+  } else if (e.button === 2 && active()) {
+    e.preventDefault();
+    rightHeld = true;
+    aimClick(e,false);
+    lastMoveSent = lastMoveMarker = performance.now();
+  }
 });
-$("arena").addEventListener("click",(e) => {
-  if (e.button===0 && active() && attackAim) aimClick(e,true);
+window.addEventListener("pointermove",(e) => {
+  if (!minimapDragging) return;
+  const target = minimapWorldPoint(e.clientX,e.clientY,true);
+  if (target) { scene?.centerOn(target); drawArena(); }
+});
+window.addEventListener("pointerup",(e) => {
+  if (e.button === 2) rightHeld = false;
+  if (e.button === 0) minimapDragging = false;
 });
 $("arena").addEventListener("wheel",(e) => {
   e.preventDefault();
@@ -542,34 +681,53 @@ document.addEventListener("keydown",(e) => {
     if (e.code === "Space" && spaceHeld) e.preventDefault();
     return;
   }
-  const focus = document.activeElement?.tagName;
-  if (["INPUT","SELECT","TEXTAREA"].includes(focus)) return;
-  if (focus === "BUTTON") return;
+  const el = document.activeElement;
+  const tag = el?.tagName;
+  if (tag === "SELECT" || tag === "TEXTAREA" || (tag === "INPUT" && el.type !== "checkbox")) return;
   if (mode === "live") {
-    const key = e.key.toLowerCase();
-    if (e.code === "Space" && active()) {
+    if (readyPhase === "waiting") {
+      if (e.code === "Escape") {
+        if (battle.classList.contains("immersive")) {
+          battle.classList.remove("immersive");
+          fullscreenChanged();
+        }
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || IGNORED_READY_CODES.has(e.code) || /^F\d+$/.test(e.code)) return;
+      e.preventDefault();
+      if (tag === "BUTTON" || tag === "INPUT") $("arena").focus({preventScroll:true});
+      setReadyPhase("countdown");
+      return;
+    }
+    if (e.code === "Space" && liveSession()) {
+      if (tag === "BUTTON") return;
       e.preventDefault();
       spaceHeld = true;
       cameraStatus();
       drawArena();
-    } else if (key === "a" && active()) {
+    } else if (e.code === "KeyA" && active()) {
       e.preventDefault();
+      if (tag === "BUTTON" || tag === "INPUT") $("arena").focus({preventScroll:true});
       if ($("quickAttack").checked) orderAtPointer(true);
       else setAttackAim(true);
-    } else if (e.key === "Escape") {
+    } else if (e.code === "Escape") {
       setAttackAim(false);
       if (battle.classList.contains("immersive")) {
         battle.classList.remove("immersive");
         fullscreenChanged();
       }
-    } else {
-      const cmd = {q:"q",w:"w",e:"e",r:"r",f:"flash",s:"stop"}[key];
-      if (cmd) { e.preventDefault(); setAttackAim(false); issue(cmd); }
+    } else if (!e.ctrlKey && !e.metaKey && !e.altKey && SKILL_CODES[e.code]) {
+      if (!active()) return;
+      e.preventDefault();
+      if (tag === "BUTTON" || tag === "INPUT") $("arena").focus({preventScroll:true});
+      setAttackAim(false);
+      issue(SKILL_CODES[e.code]);
     }
   } else if (replay) {
+    if (tag === "BUTTON") return;
     if (e.code === "Space") { e.preventDefault(); togglePlay(); }
-    if (e.key === "ArrowLeft") { e.preventDefault(); seek(frameIndex-1); }
-    if (e.key === "ArrowRight") { e.preventDefault(); seek(frameIndex+1); }
+    if (e.code === "ArrowLeft") { e.preventDefault(); seek(frameIndex-1); }
+    if (e.code === "ArrowRight") { e.preventDefault(); seek(frameIndex+1); }
   }
 });
 document.addEventListener("keyup",(e) => {
@@ -582,6 +740,9 @@ document.addEventListener("keyup",(e) => {
 window.addEventListener("blur",() => {
   cursor = null;
   spaceHeld = false;
+  rightHeld = false;
+  minimapDragging = false;
+  pointerOverChrome = false;
   cameraStatus();
   setAttackAim(false);
 });
@@ -609,8 +770,22 @@ function animate(t) {
   const seconds = Math.min(.05,(t-cameraTime)/1000);
   cameraTime = t;
   const zooming = updateZoom(seconds);
-  if (active() && !spaceHeld && cursor && seconds)
-    scene?.pan(cursor,$("arena").getBoundingClientRect(),seconds,state.radius,liveDistance);
+  if (readyPhase === "countdown") {
+    syncReadyOverlay(t);
+    if (t >= countdownEnd) {
+      setReadyPhase("idle", t);
+      liveReceived = t;
+      send({type:"begin"});
+    }
+  }
+  const panned = liveSession() && !spaceHeld && !minimapDragging && !pointerOverChrome && cursor && seconds
+    && scene?.pan(cursor,$("arena").getBoundingClientRect(),seconds,state.radius,liveDistance);
+  if (rightHeld && active() && cursor && t - lastMoveSent >= 90) {
+    const showMarker = t - lastMoveMarker >= 220;
+    orderAtPointer(false, showMarker);
+    lastMoveSent = t;
+    if (showMarker) lastMoveMarker = t;
+  }
   if (playing && replay && mode === "replay") {
     playTime += (t-prevTime)/1000 * Number($("replaySpeed").value);
     prevTime = t;
@@ -619,25 +794,29 @@ function animate(t) {
     if (next === replay.frames.length-1) togglePlay();
   }
   if (marker && t >= marker.until) marker = null;
-  if (zooming || (mode === "live" ? state && !state.done : playing)) drawArena(t);
+  if (zooming || panned || (mode === "live" ? state && !state.done : playing)) drawArena(t);
   requestAnimationFrame(animate);
 }
-$("opponent").onchange = updateOpponentChampions;
-$("start").onclick = () => {
+function startMatch() {
   if ($("start").disabled) return;
   const message = {type:"start",opponent:$("opponent").value,temperature:Number($("temperature").value),
                    speed:Number($("speed").value),player_champion:$("playerChampion").value,
-                   opponent_champion:$("opponentChampion").value};
+                   opponent_champion:$("opponentChampion").value,hold:true};
   starting = true;
+  setReadyPhase("idle");
   updateStartButton();
   $("fullscreen").disabled = false;
   liveSpeed = message.speed;
-  requestFull();
+  if ($("autoFullscreen").checked) requestFull();
   setNotice("");
   if (socket?.readyState === WebSocket.OPEN) send(message);
   else { pendingStart = message; connect(); }
-};
+}
+$("opponent").onchange = updateOpponentChampions;
+$("start").onclick = startMatch;
+$("rematch").onclick = startMatch;
 $("save").onclick = () => send({type:"save"});
+$("resultSave").onclick = () => send({type:"save"});
 $("liveTab").onclick = () => switchMode("live");
 $("replayTab").onclick = () => switchMode("replay");
 $("focus").onclick = () => setCamera(true);
@@ -649,8 +828,12 @@ $("fullscreen").onclick = () => {
     fullscreenChanged();
   } else {
     requestFull();
-    $("arena").focus({preventScroll:true});
   }
+  $("arena").focus({preventScroll:true});
+};
+$("autoFullscreen").onchange = () => {
+  try { localStorage.setItem("lolrl.autoFullscreen",String($("autoFullscreen").checked)); } catch {}
+  $("arena").focus({preventScroll:true});
 };
 $("quickAttack").onchange = () => {
   try { localStorage.setItem("lolrl.quickAttack",String($("quickAttack").checked)); } catch {}
