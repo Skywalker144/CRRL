@@ -142,18 +142,32 @@ class ResidualLSTM(nn.Module):
         return torch.stack(states, dim=1).float()
 
 
-def _rehydrate(encoder, recurrent, obs, lengths, hidden=None):
-    # Build the row-major packed order from CPU lengths. Padding may contain
-    # stale category IDs, so only live episode rows reach the embedding tables.
-    lengths, order = lengths.sort(descending=True)
-    live = torch.arange(int(lengths[0]))[:, None] < lengths[None, :]
-    times, seats = live.nonzero(as_tuple=True)
+class PrefixOrder:
+    """Time-major packed LSTM order, shared by policies reading the same prefixes."""
+
+    def __init__(self, lengths, device):
+        lengths, order = lengths.sort(descending=True)
+        live = torch.arange(int(lengths[0]))[:, None] < lengths[None, :]
+        self.times, seats = live.nonzero(as_tuple=True)
+        self.seats = order[seats]
+        self.sizes = live.sum(1)
+        self.order, self.inverse = order.to(device), order.argsort().to(device)
+
+    def rehydrate(self, model, obs, hidden=None):
+        encoded = torch.cat([
+            model.encoder({k: v[start:start + 4096] for k, v in obs.items()})[0]
+            for start in range(0, len(self.times), 4096)
+        ])
+        packed = PackedSequence(encoded, self.sizes, self.order, self.inverse)
+        return model.recurrent.rehydrate(packed, hidden)
+
+
+def _rehydrate(model, obs, lengths, hidden):
     device = obs["global_feat"].device
-    times, seats = times.to(device), order[seats].to(device)
-    encoded = torch.cat([encoder({k: v[t, s] for k, v in obs.items()})[0]
-                         for t, s in zip(times.split(4096), seats.split(4096))])
-    packed = PackedSequence(encoded, live.sum(1), order.to(device), order.argsort().to(device))
-    return recurrent.rehydrate(packed, hidden)
+    prefix = PrefixOrder(lengths, device)
+    times, seats = prefix.times.to(device), prefix.seats.to(device)
+    # Padding can contain stale category IDs. Gather only live episode rows.
+    return prefix.rehydrate(model, {k: v[times, seats] for k, v in obs.items()}, hidden)
 
 
 class ActionLogits(NamedTuple):
@@ -218,7 +232,7 @@ class Policy(nn.Module):
         return self.recurrent.initial(batch, device)
 
     def rehydrate(self, obs, lengths, hidden=None):
-        return _rehydrate(self.encoder, self.recurrent, obs, lengths, hidden)
+        return _rehydrate(self, obs, lengths, hidden)
 
     def forward(self, obs, h, *, auxiliary=True):
         encoded, condition = self.encoder(obs)
@@ -274,7 +288,7 @@ class PrivilegedCritic(nn.Module):
         return self.recurrent.initial(batch, device)
 
     def rehydrate(self, privileged, lengths, hidden=None):
-        return _rehydrate(self.encoder, self.recurrent, privileged, lengths, hidden)
+        return _rehydrate(self, privileged, lengths, hidden)
 
     def evaluate(self, privileged, hidden, *, with_q):
         encoded, condition = self.encoder(privileged)
