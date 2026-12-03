@@ -44,6 +44,8 @@ For an overnight run, use `bash scripts/run.sh run --config configs/lol_aatrox_l
 
 The local RTX 5080 X-Bow and sky-5090 Aatrox launch commands use dedicated host profiles. The 5080 launch sets a 5,400 MiB CUDA allocator budget. [Host measurements and overnight commands](docs/pipeline_tuning.md)
 
+For X-Bow PFSP, `bash scripts/run.sh run --config configs/cr_xbow_emagnet_compact --updates 10` starts an independent run in `data/cr_xbow_emagnet_compact`. This profile skips trailing empty entity slots in learner minibatches. [RTX 5090 throughput and numerical checks](docs/pipeline_tuning.md#wall-clock-throughput-on-the-rtx-5090)
+
 The top-lane profile combines RIPO, EMAgnet, mixed matchmaking and a privileged all-command Q head. Run `bash scripts/run.sh run --config configs/checks/lol_toplane_smoke` for one CUDA update and a paired LaneBot evaluation. [Top-lane rules and training](docs/lol_toplane.md)
 
 The sync helper sends tracked working-tree files by default. Use `bash scripts/sync_5090.sh --uncommitted --dry-run --build` to preview the working tree offline, including untracked source files, profile overlays and vendored web modules. The preview excludes run data, checkpoints, shared objects and caches. Removing `--dry-run` transfers the listed contents and builds both LoL extensions and the CR packer on the worker. Multi-host experiments need the same absolute checkout path, matching runtimes, and a shared experiment output directory with POSIX locks and atomic rename. Omit `--dry-run` from an experiment command to launch on the local GPU and `sky-5090`. [Experiment configuration](docs/configuration.md)
