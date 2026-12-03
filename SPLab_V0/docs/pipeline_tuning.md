@@ -15,9 +15,41 @@ Use `configs/lol_aatrox_emagnet` without the allocator override for LoL. Omit `-
 
 The CR collector keeps one Java vector arena per trainer. Each complete rollout resets the arena, seeds, deck plan, orientations, histories and auxiliary labels using the same seeded draw as a fresh session. The arena is reusable scratch state. The next rollout still derives from the checkpointed RNG and matchmaking state. Sampling stages the action, score estimates and log probabilities in pinned buffers and waits for them together before stepping. CR records privileged targets while inference is in flight, and skips shaping potentials and return targets when the scheduled weight is zero.
 
+The CR graph actor pads the seat and event dimensions in its pinned input packet. It repeats the last real observation for unused seats and draws uniforms only for real seats. The profiler's `cr_vector_step_ms` measures wall time inside `VectorBattle.step()`, including the Java battle update and its output buffers. This time is part of sampling and is already included in total update time.
+
 CR packs variable-width event history once per rollout and preserves the original maximum history width for each minibatch. During multi-epoch CUDA learning, the first shuffled epoch fills a bounded FP32 host cache for the pre-update policy and frozen reference logits. Later epochs gather those rows in their own shuffled order. The cache retains the log probabilities at their original precision and reuses the legality masks derived from the current observation. The host cache is capped at 3 GiB and exists only for the current update. Step-cadence EMAgnet still evaluates its evolving reference at every optimizer step.
 
 LoL gathers valid recurrent prefix rows once per minibatch. The current, old and magnet policies each rebuild their own hidden state using that packed input and the same episode boundaries. Training gathers active learner positions by their integer row coordinates, in the same time-major order as the boolean mask. The post-update stream refresh packs only live episode prefixes before transfer.
+
+The Aatrox collector requests its four entity slots directly from the C++ batch. Full-roster batches use the full entity width. CUDA input fields are queued on the consuming stream. Recurrent rollouts can reuse BF16 weight casts until collection ends, before the next optimizer step.
+
+The optional `configs/cr_xbow_emagnet_compact` profile trims the common empty tail of each X-Bow learner minibatch before transfer. It keeps the positions of live entities, including those beyond the attention limit that contribute to the spatial grid. The remaining entity width is rounded up to a multiple of eight. Rollout and deployment retain their usual input shape. The learning objective and masks are the same. A different tensor width can change BF16 rounding and subsequent sampled games. [Profile setting](../configs/cr_xbow_emagnet_compact/train.cfg) · [Fixed-observation BF16 probe](../data/perf_5090_dec03/entity-probe.json)
+
+### Training and inference precision
+
+The game training profiles inherit `precision.bf16 = true`. The CUDA learner, rollout actor and evaluator use BF16 autocast for eligible network operations. Parameters and AdamW moments use FP32. Action log probabilities, importance ratios and conditional KL use FP32. Return targets are stored in FP32, with FP64 log-ratio arithmetic for V-trace. CPU model execution uses the ordinary FP32 path. CR stores some observation scalars in FP16 before the network reads them. [Precision defaults](../configs/baseline_ppo/train.cfg) · [Action distributions](../python/splab/core/action_space.py) · [Returns](../python/splab/core/returns.py)
+
+Use `--no-bf16` on the profiler to measure a CUDA run with autocast disabled. FP32 kernels follow the runtime's matmul and cuDNN TF32 settings. Compare the same update numbers, temperatures, rollout sizes, optimizer minibatches and evaluation schedule. Report environment steps per wall second and training updates per hour separately when episode lengths vary. Playing strength at a fixed training budget requires paired games on held-out seeds.
+
+### Wall-clock throughput on the RTX 5090
+
+These PFSP measurements use seed 7301, active EMAgnet and the original production rollout and minibatch sizes. They include the run journal and checkpoint I/O and exclude periodic evaluation. The environment-step rates below are total transitions divided by total wall time after one warmup update.
+
+| Game | BF16 reference steps/s | BF16 optimized steps/s | Reference / optimized seconds per update | Measured updates |
+| --- | ---: | ---: | ---: | ---: |
+| LoL Aatrox | 26,911 | 28,205–28,827 | 2.44 / 2.27–2.32 | 5 per run |
+| CR X-Bow, standard | 2,039 | 2,058 | 28.88 / 27.77 | 3 |
+| CR X-Bow, compact learner | 2,039 | 2,194–2,226 | 28.88 / 26.20–26.42 | 3 per run |
+
+Ranges show two optimized runs compared with one reference run. CR plays complete episodes. Its ordinary CUDA runs can visit different trajectories and take different numbers of SGD steps even with the same seed. The one-percent change in the standard CR profile is within the variation in these short measurements. The compact learner measured 7.6–9.2% more steps/s than the reference and used 3,892–3,899 MiB peak allocated memory versus 4,250 MiB. [LoL reference](../data/perf_5090_dec03/lol-before/summary.json) · [LoL runs 1](../data/perf_5090_dec03/lol-cast-cache/summary.json) and [2](../data/perf_5090_dec03/lol-delivered/summary.json) · [CR reference](../data/perf_5090_dec03/cr-before/summary.json) · [CR standard](../data/perf_5090_dec03/cr-after/summary.json) · [CR compact runs 1](../data/perf_5090_dec03/cr-compact/summary.json) and [2](../data/perf_5090_dec03/cr-delivered/summary.json)
+
+For 512 Aatrox games, gathering public and private observations from the C++ simulator took 0.083 ms versus 0.334 ms when gathering all slots and copying the first four in Python. In standard X-Bow training the entire CR vector step, including output buffers, took 3.29 s of 27.77 s per update. Doubling its speed with every other phase held fixed would increase end-to-end throughput by about 6.3%. [LoL packing timings](../data/perf_5090_dec03/lol-obs-packing.json) · [CR phase timings](../data/perf_5090_dec03/cr-after/summary.json)
+
+With CUDA deterministic warn-only mode, the full-size eight-thread CR comparison produced identical learner, deployment, optimizer, magnet and RNG state after three updates. It measured 1,232 versus 1,219 steps/s over the last two updates. The ordinary LoL run matched every update's loss, learner decision count and SGD step count over six updates. Its maximum absolute learner-weight difference was 1.20e-7. [State and metric comparison](../data/perf_5090_dec03/training-parity.json) · [CR matched reference](../data/perf_5090_dec03/cr-matched-old/summary.json) · [CR matched optimized](../data/perf_5090_dec03/cr-matched-new/summary.json)
+
+Over updates two and three, BF16 versus disabled autocast measured 30,397 versus 25,579 steps/s for LoL, and 2,060 versus 1,363 for CR. LoL's rollout alone was faster with autocast disabled. Its BF16 learner saved more time than the rollout added. The runtime used the highest FP32 matmul setting and allowed cuDNN TF32. [LoL BF16 updates](../data/perf_5090_dec03/lol-cast-cache/metrics.jsonl) · [LoL FP32 updates](../data/perf_5090_dec03/lol-fp32/metrics.jsonl) · [CR BF16 updates](../data/perf_5090_dec03/cr-after/metrics.jsonl) · [CR FP32 updates](../data/perf_5090_dec03/cr-fp32/metrics.jsonl)
+
+At fixed weights, the two precision modes chose the same highest-probability command on 3,281 of 3,284 LoL seat observations and all 3,169 CR seat observations with more than one legal command. Both networks saw the same history. The mean absolute difference in predicted win probability was 0.035 percentage points for LoL and 0.038 for CR. These early checkpoints came from updates six and four respectively. The CR policy's top command was always WAIT on this sample. When conditioned on the card actually played, the two precisions ranked the same placement cell first on 349 of 393 plays (88.8%). LoL's conditional action choices matched on all 1,262 applicable sampled commands. Equal-time playing strength remains unmeasured. [LoL inference comparison](../data/perf_5090_dec03/lol-full-inference.json) · [CR inference comparison](../data/perf_5090_dec03/cr-full-inference.json)
 
 ### Wall-clock throughput on the RTX 5080
 
@@ -62,7 +94,7 @@ These allocator checks each exercise one cold update with active EMAgnet and the
 | CR / 1024 | 50,726 | 4,617 / 5,560 |
 | LoL / 16384 | 3,276 | 7,522 / 9,126 |
 
-Each profile retains its original minibatch. Direct 5090 measurements for these PFSP profiles are pending. [CR capped](../data/pipeline_emagnet_5080/cr-large-cap/failure.json) · [CR full budget](../data/pipeline_emagnet_5080/cr-large-full/summary.json) · [LoL capped](../data/pipeline_emagnet_5080/lol-large-cap/failure.json) · [LoL full budget](../data/pipeline_emagnet_5080/lol-large-full/summary.json)
+Each profile retains its original minibatch. [CR capped](../data/pipeline_emagnet_5080/cr-large-cap/failure.json) · [CR full budget](../data/pipeline_emagnet_5080/cr-large-full/summary.json) · [LoL capped](../data/pipeline_emagnet_5080/lol-large-cap/failure.json) · [LoL full budget](../data/pipeline_emagnet_5080/lol-large-full/summary.json)
 
 ## Mixed-league host profiles
 
