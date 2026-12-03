@@ -37,6 +37,7 @@ class PhaseClock:
 
     def reset(self):
         self.ns = Counter()
+        self.cr_step_ns = 0
         self.phase = "league_other"
         self.last = None
 
@@ -121,6 +122,17 @@ def probes(trainer, clock, steps, detailed, *, wrap_train=True):
             return create
 
         install(adapter, "session", session_factory)
+        if trainer.config.game == "cr":
+            from crforge_env import VectorBattle
+
+            def cr_step(fn):
+                def call(*args, **kwargs):
+                    start = perf_counter_ns()
+                    result = fn(*args, **kwargs)
+                    clock.cr_step_ns += perf_counter_ns() - start
+                    return result
+                return call
+            install(VectorBattle, "step", cr_step)
         if detailed:
             if wrap_train:
                 install(trainer, "train", timed("learner_step"))
@@ -152,12 +164,15 @@ def probes(trainer, clock, steps, detailed, *, wrap_train=True):
 
             def transfer(fn):
                 def call(data, *args, **kwargs):
-                    if isinstance(data, np.ndarray) and torch.device(kwargs.get("device") or "cpu").type == "cuda":
+                    dest = kwargs.get("device", args[0] if args else None)
+                    host = isinstance(data, np.ndarray) or isinstance(data, torch.Tensor) and data.device.type == "cpu"
+                    if host and isinstance(dest, (str, torch.device)) and torch.device(dest).type == "cuda":
                         with clock.scope("h2d_copy"):
                             return fn(data, *args, **kwargs)
                     return fn(data, *args, **kwargs)
                 return call
             install(torch, "as_tensor", transfer)
+            install(torch.Tensor, "to", transfer)
             if trainer.config.game == "cr":
                 from splab.games.cr.actor import Packet
                 from splab.games.cr.targets import LeagueTargets
@@ -185,6 +200,8 @@ def summarize(args, rows):
                    updates_per_hour=3_600_000 * len(rows) / elapsed, peak_vram_mib=max(r["peak_vram_mib"] for r in rows),
                    reserved_mib=max(r["reserved_mib"] for r in rows),
                    phases_ms={k: v / len(rows) for k, v in phases.items()})
+    if "cr_vector_step_ms" in rows[0]:
+        summary["cr_vector_step_ms"] = sum(r["cr_vector_step_ms"] for r in rows) / len(rows)
     write_json(args.output / "summary.json", summary)
     print(json.dumps(summary), flush=True)
 
@@ -212,6 +229,7 @@ def profile_pfsp(args, config):
                           reserved_mib=torch.cuda.max_memory_reserved(clock.device) / 2**20,
                           phases_ms={k: ns / 1e6 for k, ns in clock.ns.items()} if clock.enabled else {})
             if jvm_before is not None:
+                result["cr_vector_step_ms"] = clock.cr_step_ns / 1e6
                 count, ms, heap = jvm_stats(config.game)
                 result.update(jvm_gc_count=count - jvm_before[0], jvm_gc_ms=ms - jvm_before[1], jvm_heap_mib=heap)
             measurements.append(result)
@@ -277,6 +295,7 @@ def profile(args, config, folder):
                 if "emagnet_kl" in metrics:
                     row["emagnet_kl"] = metrics["emagnet_kl"]
                 if gc_before is not None:
+                    row["cr_vector_step_ms"] = clock.cr_step_ns / 1e6
                     count, ms, heap = jvm_stats(config.game)
                     row.update(jvm_gc_count=count - gc_before[0], jvm_gc_ms=ms - gc_before[1], jvm_heap_mib=heap)
                 print(json.dumps(row), flush=True)
@@ -300,6 +319,8 @@ def main():
     parser.add_argument("--magnet-warmup", type=int)
     parser.add_argument("--no-evaluation", action="store_true", help="skip reporting and plots during PFSP profiling")
     parser.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None,
+                        help="override CUDA BF16 autocast for this profile run")
     parser.add_argument("--wall-only", action="store_true", help="synchronize only update boundaries")
     parser.add_argument("--allocator-limit-mib", type=int, help="cap PyTorch CUDA allocator during the run")
     args = parser.parse_args()
@@ -309,7 +330,7 @@ def main():
         return replace(section, **{n: getattr(args, n) for n in names if getattr(args, n) is not None})
 
     config = replace(config, environment=overrides(config.environment, ("games", "threads")),
-                     train=overrides(config.train, ("minibatch", "cuda_graph")),
+                     train=overrides(config.train, ("minibatch", "cuda_graph", "bf16")),
                      selfplay=overrides(config.selfplay, ("magnet_warmup",)),
                      run=replace(config.run, eval_every=0, auto_plot=False) if args.no_evaluation else config.run).validate()
     if config.selfplay.league_mode not in {"mixed_league", "stratified_pfsp"} or torch.device(config.run.device).type != "cuda":
@@ -323,6 +344,7 @@ def main():
     write_json(args.output / "command.json", dict(argv=sys.argv, pid=os.getpid(),
                omp_num_threads=os.environ.get("OMP_NUM_THREADS"), torch_num_threads=torch.get_num_threads(),
                float32_matmul_precision=torch.get_float32_matmul_precision(),
+               cudnn_allow_tf32=torch.backends.cudnn.allow_tf32,
                cudnn_benchmark=torch.backends.cudnn.benchmark))
     snapshot_source(args.output, ROOT, config.run.device)
     scratch = ROOT / "tmp"
