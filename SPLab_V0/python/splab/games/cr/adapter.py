@@ -5,16 +5,19 @@ import torch
 from torch.nn import functional as F
 
 from ...config import Config
-from ...core.action_space import ActionTree, Head, categorical_kl, chosen, logsumexp, row, weighted
+from ...core.action_space import (ActionTree, Head, categorical_entropy, categorical_kl, chosen,
+                                  logsumexp, row, weighted)
 from ...core.schedules import scale
 from ..base import PolicyOutput, Prediction, frame_rows
 from .actor import Actor, sample_heads
-from .arena import ENTITY, OBS_VERSION
+from .arena import DECISION_SECONDS, ENTITY, OBS_VERSION
 from .battle import BattleNet, CommandCritic
 from .catalog import CLASSIC6, CLASSIC_DECKS, FIELDS, Catalog, pool_names
 from .parallel import ArenaSession
 from .runtime import prepare_runtime
 from .targets import auxiliary
+
+CARD_FAMILIES = ("troop", "building", "spell")
 
 
 def tensors(obs, device):
@@ -31,12 +34,15 @@ def arena_identity(arena):
 def make_model(config, vocab, scalars):
     n = config.network
     return BattleNet(vocab, scalars, n.width, n.layers, n.heads, len(FIELDS),
-                     game_prior=config.selfplay.prior_mode == "game_default", auxiliary=n.auxiliary)
+                     game_prior=config.selfplay.prior_mode == "game_default", auxiliary=n.auxiliary,
+                     wait_reference=0.94 if config.selfplay.prior_decay_updates else 0.93)
 
 
 class Adapter:
     recurrent = False
     fixed_episode_batch = True
+    mask_unselectable = True
+    shape_event_lambdas = (0.995, 0.92)
     max_steps = 1300
     head_names = ("cmd", "pos")
 
@@ -55,13 +61,20 @@ class Adapter:
         self.bots = ("ScriptedBot", "PekkaBot") if deck == "pekka-bridge" else ("ScriptedBot",)
         self._blueprint = None
         self._actors = {}
+        self._use_graphs = True
 
     def blueprint(self):
         if self._blueprint is None:
             session = self.session(1, self.config.run.seed)
             try:
                 rows = session.observe().public
-                names = ("", *session.arena.v.vocabulary)
+                arena = session.arena
+                names = ("", *arena.v.vocabulary)
+                self._card_ids = {name: idx for idx, name in enumerate(names) if name}
+                self._card_names = names
+                self._entity_kinds = arena.s.kinds
+                self._entity_flags = arena.s.flags
+                self._tile_units = arena.s.tile_units
                 self._identity = arena_identity(session.arena)
                 self._blueprint = (
                     len(names) - 1, rows["scalars"].shape[-1],
@@ -101,11 +114,14 @@ class Adapter:
         return None
 
     def drop_actors(self, models):
-        for model in models:
+        dropped = [model for model in models if model in self._actors]
+        if dropped and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        for model in dropped:
             self._actors.pop(model, None)
 
     def clear_actors(self, keep):
-        self._actors = {m: a for m, a in self._actors.items() if m in keep}
+        self.drop_actors(model for model in self._actors if model not in keep)
 
     @staticmethod
     def distribution(cmd, pos, mask):
@@ -115,7 +131,7 @@ class Adapter:
                                            F.pad(mask, (0, 0, 1, 0))))
 
     def act(self, model, obs, state, generator, temperature=1.0):
-        if self.config.train.cuda_graph and self.device.type == "cuda" and temperature == 1.0:
+        if self.config.train.cuda_graph and self._use_graphs and self.device.type == "cuda" and temperature == 1.0:
             actor = self._actors.get(model)
             if actor is None:
                 actor = self._actors[model] = Actor(model, self.device, bf16=self.config.train.bf16)
@@ -164,19 +180,55 @@ class Adapter:
     def idle(actions):
         return actions[..., 0] == 0
 
+    @staticmethod
+    def selectable_mask(obs_public):
+        return obs_public["mask"].any(axis=-1)
+
+    def card_families(self):
+        if not hasattr(self, "_card_family"):
+            static = self.blueprint()[2].numpy()[:, 1:4]
+            self._card_family = np.where(static.sum(-1) > 0, static.argmax(-1), -1)
+        return self._card_family
+
+    def extra_metrics(self, current, public, actions):
+        position = current.heads[0]
+        size = position.legal[..., 1:, :].sum(-1)
+        usable = size > 1
+        ent = categorical_entropy(position.logits[..., 1:, :]) / size.clamp_min(2).float().log()
+        ent = ent.clamp(0.0, 1.0)
+        cards = public["cards"][..., :4].long()
+        if not hasattr(self, "_card_family_tensor"):
+            self._card_family_tensor = torch.as_tensor(self.card_families(), device=cards.device)
+            self._deck_card_names = tuple(self.deck or ())
+            self._deck_card_ids = cards.new_tensor([self._card_ids[name] for name in self._deck_card_names])
+        families = self._card_family_tensor[cards]
+        family_masks = families[..., None] == torch.arange(len(CARD_FAMILIES), device=cards.device)
+        card_masks = cards[..., None] == self._deck_card_ids
+        masks = torch.cat((torch.ones_like(usable[..., None]), family_masks, card_masks), dim=-1)
+        masks &= usable[..., None]
+        names = ("norm_entropy_pos", *(f"ent_pos_{name}" for name in CARD_FAMILIES),
+                 *(f"card_ent_{name}" for name in self._deck_card_names))
+        # Each usable hand slot contributes once, independent of the sampled action.
+        averages = (ent[..., None] * masks).flatten(0, -2).sum(0) / masks.flatten(0, -2).sum(0)
+        return dict(zip(names, averages.unbind(), strict=True),
+                    cond_entropy_cmd=categorical_entropy(current.cmd).mean())
+
     def rollout_metrics(self, rollout):
         active = rollout.active
         if not active.any():
             return {}
-        if not hasattr(self, "_card_family"):
-            static = self.blueprint()[2].numpy()[:, 1:4]
-            self._card_family = np.where(static.sum(-1) > 0, static.argmax(-1), -1)
-        family_table = self._card_family
+        family_table = self.card_families()
         actions = rollout.actions
         steps = len(rollout.frames)
         opp_total = wait_on_opp = active_total = elx8_total = cap_total = 0
         family_hist = np.zeros((3, 576), dtype=np.int64)
-        spell_casts = spell_near = 0
+        play_counts = np.zeros(len(family_table), dtype=np.int64)
+        spell_counts, near_unit, near_any = (np.zeros_like(play_counts) for _ in range(3))
+        spell_near = 0
+        elixir_played = 0.0
+        kinds, flags, tile = self._entity_kinds, self._entity_flags, self._tile_units
+        legacy_flags = flags["alive"] | flags["hidden"]
+        visible_flags = legacy_flags | flags.get("underground", 0)
         kind_i, side_i, x_i, y_i, flags_i = (ENTITY.index(k) for k in ("kind", "side", "x", "y", "flags"))
         for t in range(steps):
             act_row = active[t]
@@ -200,22 +252,49 @@ class Adapter:
             play_pos = pos[played]
             hand = pub["cards"][act_row][played, :4]
             card_ids = hand[np.arange(len(play_cmd)), play_cmd]
+            elixir_played += float(avail[played].sum())
+            np.add.at(play_counts, card_ids, 1)
             fams = family_table[card_ids]
             valid = fams >= 0
             if valid.any():
                 np.add.at(family_hist, (fams[valid], play_pos[valid]), 1)
             spells = fams == 2
             if spells.any():
-                spell_casts += int(spells.sum())
+                ids = card_ids[spells]
+                np.add.at(spell_counts, ids, 1)
                 cells = play_pos[spells]
-                sx = (cells % 18) * 1000 + 500
-                sy = (cells // 18) * 1000 + 500
+                sx = (cells % 18) * tile + tile / 2
+                sy = (cells // 18) * tile + tile / 2
                 ent = pub["ent"][act_row][played][spells]
-                enemy = (ent[:, :, kind_i] == 1) & (ent[:, :, side_i] == 1) & ((ent[:, :, flags_i] & 33) == 1)
-                dx = ent[:, :, x_i].astype(np.float32) - sx[:, None]
-                dy = ent[:, :, y_i].astype(np.float32) - sy[:, None]
-                spell_near += int((enemy & (dx * dx + dy * dy <= 2500.0 ** 2)).any(axis=1).sum())
-        out = {}
+                kind = ent[:, :, kind_i]
+                flag = ent[:, :, flags_i]
+                enemy = ent[:, :, side_i] == 1
+                chars = kind == kinds["character"]
+                units = chars | (kind == kinds.get("building", -1))
+                visible_enemy = enemy & ((flag & visible_flags) == flags["alive"])
+                dx = ent[:, :, x_i] - sx[:, None]
+                dy = ent[:, :, y_i] - sy[:, None]
+                dist2 = dx * dx + dy * dy
+                within_unit = dist2 <= (2.5 * tile) ** 2
+                within_any = dist2 <= (3.0 * tile) ** 2
+                np.add.at(near_unit, ids, (visible_enemy & units & within_unit).any(axis=1))
+                np.add.at(near_any, ids, (visible_enemy & (units | (kind == kinds["tower"]))
+                                         & within_any).any(axis=1))
+                legacy_visible = enemy & ((flag & legacy_flags) == flags["alive"])
+                spell_near += int((legacy_visible & chars & within_unit).any(axis=1).sum())
+        learners = active.any(axis=0)
+        learning_seats = int(learners.sum())
+        done = rollout.done
+        live_steps = ((~np.maximum.accumulate(done, axis=0)) | done).sum()
+        names = self.deck
+        if names is None:
+            deck_ids = np.unique(rollout.frames[0].public["cards"][learners, 5:])
+            names = tuple(self._card_names[i] for i in deck_ids if i)
+        out = dict(match_duration_s=float(live_steps / max(1, done.shape[1]) * DECISION_SECONDS),
+                   card_plays={name: float(play_counts[self._card_ids[name]] / learning_seats) for name in names})
+        plays = int(play_counts.sum())
+        if plays:
+            out["elixir_at_play"] = elixir_played / plays
         if active_total:
             out["elixir8_fraction"] = float(elx8_total / active_total)
             out["at_cap"] = float(cap_total / active_total)
@@ -223,8 +302,6 @@ class Adapter:
             out["active_wait"] = float(wait_on_opp / opp_total)
         total_plays = int(family_hist.sum())
         if total_plays:
-            names = ("troop", "building", "spell")
-
             def spatial(counts, prefix):
                 n = int(counts.sum())
                 if not n:
@@ -236,16 +313,22 @@ class Adapter:
                 out[f"{prefix}_left_share"] = float(grid[:, :9].sum() / n)
 
             spatial(family_hist.sum(axis=0), "play_all")
-            for idx, name in enumerate(names):
+            for idx, name in enumerate(CARD_FAMILIES):
                 n = int(family_hist[idx].sum())
                 out[f"family_{name}_share"] = float(n / total_plays)
                 spatial(family_hist[idx], f"play_{name}")
+        spell_casts = int(spell_counts.sum())
         if spell_casts:
-            out["spell_near_enemy_rate"] = float(spell_near / spell_casts)
+            out["spell_near_enemy_rate"] = spell_near / spell_casts
+            for idx in np.flatnonzero(spell_counts):
+                name = self._card_names[idx]
+                out[f"spell_near_unit_{name}"] = float(near_unit[idx] / spell_counts[idx])
+                out[f"spell_near_any_{name}"] = float(near_any[idx] / spell_counts[idx])
         return out
 
     def auxiliary(self, pred, private, targets, index, mask):
-        return auxiliary(pred, targets, index, mask, self.device)
+        self.last_aux_metrics = {}
+        return auxiliary(pred, targets, index, mask, self.device, metrics=self.last_aux_metrics)
 
     def prepare_update(self, model, ema, update: int) -> None:
         cfg = self.config.selfplay
@@ -254,19 +337,28 @@ class Adapter:
             model.slot_floor.fill_(floor)
             ema.slot_floor.fill_(floor)
 
+    def prior_alphas(self, update):
+        horizon = self.config.selfplay.prior_decay_updates
+        if not horizon:
+            return 0.02, 0.005, 0.005
+        decay = scale("cosine", update, horizon)
+        return (0.015 * decay, 0.025 * decay,
+                0.010 * scale("cosine", update, max(1, round(horizon * 0.625))))
+
+    def schedule_metrics(self, model, update):
+        if self.config.selfplay.prior_mode != "game_default":
+            return {}
+        return dict(zip(("prior_cmd_alpha", "prior_slot_alpha", "prior_pos_alpha"),
+                        self.prior_alphas(update), strict=True), slot_floor=float(model.slot_floor.item()))
+
     def prior(self, model, tree, old, *, update: int = 0):
         cfg = self.config.selfplay
         if cfg.prior_mode == "none":
             return tree.cmd.new_zeros(())
         horizon = cfg.prior_decay_updates
-        if horizon:
-            decay = scale("cosine", update, horizon)
-            cmd_alpha, slot_alpha = 0.015 * decay, 0.025 * decay
-            pos_alpha = 0.010 * scale("cosine", update, max(1, round(horizon * 0.625)))
-            if cmd_alpha == slot_alpha == pos_alpha == 0:
-                return tree.cmd.new_zeros(())
-        else:
-            cmd_alpha, slot_alpha, pos_alpha = 0.02, 0.005, 0.005
+        cmd_alpha, slot_alpha, pos_alpha = self.prior_alphas(update)
+        if cmd_alpha == slot_alpha == pos_alpha == 0:
+            return tree.cmd.new_zeros(())
 
         legal = tree.legal[..., 1:]
         count = legal.sum(-1, keepdim=True)
