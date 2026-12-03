@@ -177,9 +177,14 @@ function healthBar(ctx,anchor,p,frame,config,seat,mode) {
   }
 }
 
-function minimap(ctx,w,h,radius,players,cam,bottom) {
+export function minimapMetrics(w,h,radius,bottom) {
   const size = Math.min(76,w*.14,h*.20);
   const x = w-size-18, y = h-size-16-bottom;
+  return {x,y,size,scale:size*.76/radius};
+}
+
+function minimap(ctx,w,h,radius,players,cam,bottom) {
+  const {x,y,size,scale} = minimapMetrics(w,h,radius,bottom);
   ctx.save();
   circle(ctx,x,y,size);
   ctx.fillStyle = "#09101ae8";
@@ -200,7 +205,6 @@ function minimap(ctx,w,h,radius,players,cam,bottom) {
   ctx.lineWidth = 1.2;
   ctx.stroke();
 
-  const scale = size*.76/radius;
   for (const r of [.30,.55,.78]) {
     circle(ctx,x,y,size*.76*r);
     ctx.strokeStyle = "#c8b99438";
