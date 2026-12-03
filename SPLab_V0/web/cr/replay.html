@@ -14,8 +14,9 @@
  const b=Uint8Array.from(atob('__TRACE_GZIP__'),c=>c.charCodeAt(0));
  const t=JSON.parse(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
  const $=id=>document.getElementById(id),frames=t.frames,ctx=$('field').getContext('2d'),s=25;
- const cn={HogRider:'野猪骑士',Knight:'骑士',Musketeer:'火枪手',BabyDragon:'飞龙宝宝',Cannon:'加农炮',Skeletons:'骷髅兵',Skeleton:'骷髅',Fireball:'火球',Zap:'小闪',KingTower:'国王塔',PrincessTower:'公主塔',Pekka:'大皮卡',BattleRam:'攻城槌',Assassin:'刺客',Ghost:'幽灵',ElectroWizard:'电法',EliteArcher:'游侠',Poison:'毒药',Barbarian:'野蛮人'};
+ const cn={HogRider:'野猪骑士',Knight:'骑士',Musketeer:'火枪手',BabyDragon:'飞龙宝宝',Cannon:'加农炮',Skeletons:'骷髅兵',Skeleton:'骷髅',Fireball:'火球',Zap:'小闪',KingTower:'国王塔',PrincessTower:'公主塔',Pekka:'大皮卡',BattleRam:'攻城槌',Assassin:'刺客',Ghost:'幽灵',ElectroWizard:'电法',EliteArcher:'游侠',Poison:'毒药',Barbarian:'野蛮人',Barbarians:'野蛮人',Xbow:'X连弩',Tesla:'特斯拉电塔',Archer:'弓箭手',IceSpirits:'冰精灵',Log:'滚木',BarbLog:'野蛮人滚筒',IceGolemite:'冰人',GoblinBarrel:'哥布林飞桶',Goblin:'哥布林',GoblinGang:'哥布林团伙',SpearGoblin:'投矛手',Princess:'公主',InfernoTower:'地狱塔',Rocket:'火箭',LavaHound:'熔岩猎犬',Balloon:'气球兵',MegaMinion:'重甲亡灵',Minions:'亡灵',Tombstone:'骷髅墓碑',Golem:'戈仑石人',DarkWitch:'暗夜女巫',RageBarbarian:'樵夫',Tornado:'飓风',Lightning:'雷电',Miner:'掘地矿工',Valkyrie:'瓦基丽',Graveyard:'骷髅召唤',IceWizard:'寒冰法师',RoyalGiant:'皇家巨人',Mortar:'迫击炮',BombTower:'炸弹塔',GoblinCage:'哥布林牢笼',GoblinDrill:'哥布林钻机',Arrows:'万箭齐发'};
  const name=id=>cn[t.names[id]]||t.names[id]||'空槽',colors=['#77c9ff','#ffa398'];
+ const tileSize=e=>{if(e[10]===2)return (e[7]&64)?4:3;if(e[7]&32)return ['Tesla','GoblinDrill'].includes(t.names[e[1]])?2:3;return 0};
  const sideName=n=>t.human_seat!==undefined?(n===t.human_seat?'玩家':t.opponent):t.opponent==='self'?'检查点自博弈':(n===t.policy_seat?'检查点策略':t.opponent==='upstream'?'crforge 脚本':t.opponent==='snapshot'?'冻结快照':t.opponent==='uniform'?'随机组卡 · 同一战斗网':'推进脚本');
  const result=t.fault?'裁判故障':t.in_progress?'未完局快照':t.truncated||t.score==null?'对局截断':t.score===.5?'和局':((t.score===1)===(t.policy_seat===0)?'蓝胜':'红胜');
  $('detail').textContent=t.checkpoint+' · 种子 '+t.seed+' · '+result;
@@ -38,9 +39,10 @@
     ctx.fillStyle='#ff9c4844';ctx.strokeStyle='#ffc073aa';ctx.beginPath();ctx.arc(x,y,3.5*s,0,Math.PI*2);ctx.fill();ctx.stroke()}
   for(const e of entities){const target=map.get(e[8]);if(!target||e[10]!==1)continue;
     const [x,y]=coord(e),[tx,ty]=coord(target);ctx.strokeStyle=e[2]?'#ffaaa03f':'#70c6ff48';ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(tx,ty);ctx.stroke()}
-  for(const e of entities){const [x,y]=coord(e),tower=e[10]===2,unit=e[10]===1,rad=tower?14:unit?7:3;
+  for(const e of entities){const [x,y]=coord(e),tower=e[10]===2,unit=e[10]===1,ts=tileSize(e),rad=ts?ts*s/2:unit?7:3;
+   ctx.save();if(e[7]&2)ctx.globalAlpha=.55;
    ctx.fillStyle=colors[e[2]]||'#f2dda1';ctx.strokeStyle='#102126';ctx.lineWidth=1.4;ctx.beginPath();
-   if(tower||(e[7]&32))ctx.rect(x-rad,y-rad,2*rad,2*rad);else ctx.arc(x,y,rad,0,2*Math.PI);ctx.fill();ctx.stroke();
+   if(ts)ctx.rect(x-rad,y-rad,2*rad,2*rad);else ctx.arc(x,y,rad,0,2*Math.PI);ctx.fill();ctx.stroke();ctx.restore();
    if(tower||unit){ctx.fillStyle='#132123';ctx.fillRect(x-12,y-rad-6,24,3);ctx.fillStyle='#9ce4a4';ctx.fillRect(x-12,y-rad-6,24*Math.max(0,e[5])/Math.max(1,e[6]),3);
    ctx.fillStyle='#edf6ee';ctx.font='11px system-ui';ctx.textAlign='center';ctx.fillText(name(e[1])+(tower?' '+e[5]:''),Math.min(412,Math.max(38,x)),Math.min(795,y+rad+12))}}
   const seen=commands.filter(c=>c.j<=i);for(const c of seen.filter(c=>tick-c.tick<=20)){
