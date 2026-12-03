@@ -74,9 +74,9 @@ class ActionTree:
         for i, head in enumerate(heads):
             if head.parent is not None and not 0 <= head.parent < i:
                 raise ValueError("Conditional head parent must precede its child")
-            mask = torch.ones_like(head.logits, dtype=torch.bool) if head.legal is None else head.legal
             active = head.active & legal
-            mask = mask & (active.unsqueeze(-1) if head.parent is None else active[..., None, None])
+            rows = active.unsqueeze(-1) if head.parent is None else active[..., None, None]
+            mask = torch.broadcast_tensors(rows, head.logits)[0] if head.legal is None else rows & head.legal
             normalized.append(Head(masked_logs(head.logits, mask), active, mask, head.parent))
         return cls(masked_logs(cmd, legal), legal, tuple(normalized))
 
@@ -131,9 +131,9 @@ class ActionTree:
             choices.append(pick(logits))
         return torch.stack(choices, -1)
 
-    def conditional_marginals(self) -> tuple[Tensor, ...]:
+    def conditional_marginals(self, count: int | None = None) -> tuple[Tensor, ...]:
         marginals = []
-        for head in self.heads:
+        for head in self.heads[:count]:
             logp = head.logits
             if head.parent is not None:
                 logp = logsumexp(logp + marginals[head.parent].unsqueeze(-1), -2)
@@ -142,7 +142,9 @@ class ActionTree:
 
     def expected_heads(self, values: tuple[Tensor, ...], *, detach_weights=False) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
         prob = self.cmd.exp().detach() if detach_weights else self.cmd.exp()
-        marginals = self.conditional_marginals() if any(h.parent is not None for h in self.heads) else ()
+        # Only parent probabilities weight child terms in the chain rule.
+        count = max((h.parent + 1 for h in self.heads if h.parent is not None), default=0)
+        marginals = self.conditional_marginals(count)
         expected, shares = [values[0]], [torch.ones_like(values[0])]
         for head, value in zip(self.heads, values[1:]):
             if head.parent is not None:
