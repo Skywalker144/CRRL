@@ -670,6 +670,8 @@ def test_registered_league_retention_and_morning_report(tmp_path):
     main = s["last_metric"]
     assert main["policy_entropy"] == pytest.approx(sum(main[f"entropy_{h}"] for h in Adapter.head_names))
     assert np.isfinite(main["emagnet_kl"]) and main["pfsp_score"] == .5
+    initial_stats = s["rates"]["main"][Path(s["archive"][0]).name]
+    assert initial_stats["ema"] == .5 and initial_stats["games"] >= main["pfsp_completed"] > 0
     progress = (tmp_path / "PROGRESS.md").read_text()
     assert "LaneBot 50.0%" in progress and "Initial Main 50.0%" in progress
     assert "pending" not in progress and "PFSP Main checkpoint" in progress
