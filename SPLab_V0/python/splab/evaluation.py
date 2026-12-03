@@ -59,9 +59,14 @@ def match(adapter, left, right, *, pairs: int, seed: int, temperature: float = 1
             cache_file = cache / f"{key}.json"
             if cache_file.is_file():
                 return MatchResult(**read_json(cache_file))
-    models = (load_entrant(adapter, left), load_entrant(adapter, right))
+    previous_graphs = getattr(adapter, "_use_graphs", None)
+    if previous_graphs is not None:
+        adapter._use_graphs = False
+    models = []
     result = MatchResult(0, 0, 0)
     try:
+        for entrant in (left, right):
+            models.append(load_entrant(adapter, entrant))
         for reverse in (False, True):
             with closing(adapter.session(pairs, seed)) as arena:
                 done = np.zeros(pairs, dtype=bool)
@@ -96,8 +101,14 @@ def match(adapter, left, right, *, pairs: int, seed: int, temperature: float = 1
                     raise RuntimeError("Match produced a score outside win/draw/loss")
                 result += MatchResult(int((score == 1).sum()), int((score == .5).sum()), int((score == 0).sum()))
     finally:
+        if previous_graphs is not None:
+            adapter._use_graphs = previous_graphs
         if not adapter.recurrent:
             adapter.drop_actors(models)
+            models.clear()
+            model = out = None
+            if adapter.device.type == "cuda":
+                torch.cuda.empty_cache()
     if cache_file is not None:
         write_json(cache_file, vars(result))
     return result
