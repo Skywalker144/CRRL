@@ -157,11 +157,14 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
             from .plotting import plot_run
             plot_run(output)
 
+        def evaluation_due(update):
+            interval = config.run.eval_every
+            return interval and update and update % interval == 0
+
         def report(deploy):
             nonlocal last_evaluation
             update = deploy["update"]
-            due = config.run.eval_every and update and update % config.run.eval_every == 0
-            if due:
+            if evaluation_due(update):
                 path = output / "evaluation" / f"update-{update:08d}.json"
                 if not path.exists():
                     history = league.benchmarks() if mode == "mixed_league" else {}
@@ -179,8 +182,18 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
             p2sro.publish_population()
         if resume and mode == "mixed_league":
             last_evaluation = max((output / "evaluation").glob("update-*.json"), default=None)
+        recovered_elo = False
+        if resume and config.run.eval_every:
+            from .elo_tracker import backfill_elo_history
+
+            def backfill():
+                nonlocal recovered_elo
+                recovered_elo = backfill_elo_history(trainer, output, state["update"])
+
+            observation("elo backfill", backfill)
         observation("progress", lambda: report(deploy))
-        if resume and state["update"] and historical and config.run.auto_plot:
+        if (resume and state["update"] and config.run.auto_plot
+                and (historical or recovered_elo or evaluation_due(state["update"]))):
             observation("plots", plots)
 
         stopping = False
@@ -208,10 +221,21 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
                     league.cleanup(before)
                 else:
                     old_file = state["checkpoint"]
-                    opponents = pool.active(trainer.rng)
-                    row = dict(trainer.train(opponents, record=pool.record,
+                    opponents = pool.active(trainer.rng, update=trainer.update)
+                    points, games = 0.0, 0
+
+                    def record(key, score):
+                        nonlocal points, games
+                        pool.record(key, score)
+                        points += score
+                        games += 1
+
+                    row = dict(trainer.train(opponents, record=record,
                                              historical_ratio=config.selfplay.historical_ratio),
                                elapsed=elapsed())
+                    if games:
+                        row["pfsp_score"] = points / games
+                    row.update(pool.summary())
                     if mode != "selfplay" and trainer.update % config.selfplay.snapshot_every == 0:
                         pool.publish(trainer.update, trainer.policy())
                     checkpoint = f".states/update-{trainer.update:08d}-{uuid4().hex}.pt"
@@ -231,7 +255,7 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
                     observation("progress", lambda: report(deploy))
                 elif mode == "mixed_league":
                     observation("progress", lambda: league.progress(last_evaluation))
-                if config.run.auto_plot and (historical or stopping):
+                if config.run.auto_plot and (historical or stopping or evaluation_due(state["update"])):
                     observation("plots", plots)
                 print(f"update={state['update']} loss={row['loss']:.5g} elapsed={state['elapsed']:.1f}s", flush=True)
         finally:
@@ -249,14 +273,23 @@ def observation(name, operation):
 
 
 def evaluate_trainer(trainer, output, policy, history):
+    from .elo_tracker import EVAL_SEED, update_elo_history
     from .evaluation import match
 
-    reports = {}
+    update = policy["update"]
+    snapshot = output / "checkpoints" / f"update-{update:08d}.pt"
+    left = snapshot if snapshot.is_file() else policy
+    reports, played = {}, {}
     opponents = {name: f"bot:{name}" for name in trainer.adapter.bots}
     opponents.update({name: output / file for name, file in history.items()})
     for name, opponent in opponents.items():
-        result = match(trainer.adapter, policy, opponent, pairs=trainer.config.run.eval_pairs, seed=0xE10)
+        key = opponent.resolve() if isinstance(opponent, Path) else opponent
+        if key not in played:
+            played[key] = match(trainer.adapter, left, opponent, pairs=trainer.config.run.eval_pairs,
+                                seed=EVAL_SEED, cache=output / "match-cache")
+        result = played[key]
         reports[name] = vars(result) | {"score": result.score}
         if name in history:
             reports[name]["checkpoint"] = history[name]
-    write_json(output / "evaluation" / f"update-{policy['update']:08d}.json", reports)
+    observation("historical evaluation", lambda: update_elo_history(trainer, output, update, policy, played=played))
+    write_json(output / "evaluation" / f"update-{update:08d}.json", reports)
