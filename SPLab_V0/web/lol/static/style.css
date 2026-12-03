@@ -123,12 +123,40 @@ canvas { display: block; width: 100%; height: 100%; }
 }
 .field:is(:fullscreen,.immersive) .result { bottom: 145px; }
 .small { min-height: 28px; padding: 4px 9px; font-size: .8rem; }
+.ready-overlay {
+  position: absolute; inset: 0; z-index: 2; pointer-events: none;
+  display: grid; place-items: center; padding: 24px;
+  background: radial-gradient(circle at 50% 48%, #070d1638, #070d1690);
+}
+.ready-card {
+  display: grid; gap: 8px; justify-items: center; text-align: center;
+  min-width: min(320px, 86vw); padding: 18px 26px;
+  background: linear-gradient(180deg, #131e30eb, #0a101af2);
+  border: 1px solid var(--gold); border-radius: 10px;
+  box-shadow: 0 14px 40px #000b, inset 0 0 0 1px #f0d48f22;
+}
+.ready-title { font-size: 1.15rem; font-weight: 800; letter-spacing: .06em; color: var(--gold-bright); }
+.ready-countdown {
+  font: 900 3.2rem/1 ui-monospace, monospace; color: #ffe094;
+  text-shadow: 0 0 22px #c89b3c88; font-variant-numeric: tabular-nums;
+}
+.ready-hint { color: #d6e2f0; font-size: .88rem; }
+.ready-bar {
+  width: 220px; height: 6px; border-radius: 99px; overflow: hidden;
+  background: #172233; border: 1px solid #3c506b;
+}
+.ready-bar span {
+  display: block; height: 100%; width: 100%;
+  background: linear-gradient(90deg, #c89b3c, #ffe39c);
+}
 .result {
-  position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
+  position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 3;
+  display: grid; gap: 10px; justify-items: center;
   padding: 12px 22px; text-align: center; white-space: nowrap; font-weight: 700; color: var(--gold-bright);
   background: linear-gradient(180deg, #131e30f2, #0b111cf5);
   border: 1px solid var(--gold); border-radius: 6px; box-shadow: 0 8px 28px #000a;
 }
+.result-actions { display: flex; gap: 8px; justify-content: center; }
 .controls { display: flex; align-items: center; gap: 8px; min-height: 46px; padding: 6px 10px; border-top: 1px solid var(--line); }
 
 /* LoL-authentic Hextech bottom combat HUD */
