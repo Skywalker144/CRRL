@@ -120,7 +120,12 @@ class Magnet:
 
 
 def loss(cfg: SelfPlay, current: ActionTree, references: tuple[ActionTree, ...], alpha: float,
-         *, reverse_kl: tuple[Tensor, ...] | None = None) -> Tensor:
+         *, reverse_kl: tuple[Tensor, ...] | None = None, mask: Tensor | None = None) -> Tensor:
+    denom = mask.sum().clamp_min(1) if mask is not None else None
+
+    def mean(value):
+        return value.mean() if mask is None else (value * mask).sum() / denom
+
     mode = cfg.magnet_mode
     if not alpha or mode == "none" or mode == "rnad" and cfg.rnad_mode == "reward_transform":
         return current.cmd.new_zeros(())
@@ -130,10 +135,10 @@ def loss(cfg: SelfPlay, current: ActionTree, references: tuple[ActionTree, ...],
         return current.cmd.new_zeros(())
     elif mode == "mix_rev":
         multiplier = cfg.magnet_head_scales[0] if cfg.magnet_head_scales else 1.0
-        return alpha * multiplier * mixture_kl(current, references).mean()
+        return alpha * multiplier * mean(mixture_kl(current, references))
     elif mode.endswith("_fwd"):
         divergences = chain_kl(references[0], current)
     else:
         divergences = reverse_kl if reverse_kl is not None else chain_kl(current, references[0])
-    return alpha * sum((cfg.magnet_head_scales[i] if i < len(cfg.magnet_head_scales) else 1) * v.mean()
+    return alpha * sum((cfg.magnet_head_scales[i] if i < len(cfg.magnet_head_scales) else 1) * mean(v)
                        for i, v in enumerate(divergences))
