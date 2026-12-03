@@ -7,6 +7,8 @@ from torch.nn import functional as F
 from .battle import AUX_HORIZONS
 from .catalog import CLASSIC_DECKS, mirror_deck
 
+LEAGUE_AUX_WEIGHTS = (0.070, 0.019, 0.0, 0.0, 0.074, 0.018)
+
 
 def future_labels(lead, live, horizon=40):
     """Only label decisions with a still-live public observation exactly horizon steps later."""
@@ -144,26 +146,43 @@ class LeagueTargets:
 
 
 
-def auxiliary(prediction, targets, index, mask, device):
+def auxiliary(prediction, targets, index, mask, device, *, metrics=None):
     def get(key):
         return torch.as_tensor(targets["aux_" + key][index], device=device)[mask]
 
     def mean(error, valid):
         return (error * valid).sum() / valid.sum().clamp_min(1)
 
-    resource, cycle, play, lane, towers, spatial = prediction.aux
-    resource_error = F.smooth_l1_loss(resource[mask], get("resource_diff"), beta=0.1, reduction="none")
-    resource_loss = resource_error[:, :2].mean() + mean(resource_error[:, 2], get("resource_future_valid"))
+    resource, cycle, _, _, towers, spatial = prediction.aux
+    diff = get("resource_diff")
+    resource_values = resource[mask]
+    resource_error = F.smooth_l1_loss(resource_values, diff, beta=0.1, reduction="none")
+    future = get("resource_future_valid")
+    resource_loss = ((resource_error[:, :2].sum() + (resource_error[:, 2] * future).sum())
+                     / (2 * len(resource_error) + future.sum()).clamp_min(1))
     cycle_class = get("enemy_cycle").long()
-    cycle_error = F.cross_entropy(cycle[mask].transpose(1, 2), cycle_class, reduction="none")
-    play_class = get("enemy_next_play").long()
-    play_loss = F.cross_entropy(play[mask], play_class)
-    lane_error = F.binary_cross_entropy_with_logits(lane[mask], get("enemy_next_lane").float(), reduction="none")
+    cycle_logits = cycle[mask]
+    cycle_error = F.cross_entropy(cycle_logits.transpose(1, 2), cycle_class, reduction="none")
+    if metrics is not None:
+        with torch.no_grad():
+            known = cycle_class >= 0
+            hand = cycle_class == 0
+            top4 = cycle_logits.softmax(-1)[..., 0].topk(4, dim=1).indices
+            complete = hand.sum(1) == 4
+            cycle_correct = (cycle_logits.argmax(-1) == cycle_class).float()
+            hand_correct = hand.gather(1, top4).float().mean(1)
+            # Empty supports yield NaN on device and are omitted by minibatch reduction.
+            metrics.update(aux_cycle_acc=(cycle_correct * known).sum() / known.sum(),
+                           aux_hand_acc=(hand_correct * complete).sum() / complete.sum(),
+                           aux_elixir_mae=10.0 * (resource_values[:, 0] - diff[:, 0]).abs().mean())
     tower_error = F.smooth_l1_loss(towers[mask], get("future_lanes"), beta=0.1,
                                   reduction="none").mean(-1)
     bits = torch.arange(8, device=device)
     heat = ((get("spatial")[..., None] >> bits) & 1).flatten(-2).float()
-    spatial_error = F.binary_cross_entropy_with_logits(spatial[mask], heat, reduction="none").mean((1, 2))
-    return (resource_loss + mean(cycle_error, cycle_class >= 0) + play_loss
-            + mean(lane_error, play_class != 0) + mean(tower_error, get("future_lanes_valid"))
-            + mean(spatial_error, get("spatial_valid")))
+    spatial_error = F.binary_cross_entropy_with_logits(
+        spatial[mask], heat, pos_weight=torch.tensor(8.0, device=device), reduction="none"
+    ).mean((1, 2))
+    resource_w, cycle_w, _, _, tower_w, spatial_w = LEAGUE_AUX_WEIGHTS
+    return (resource_w * resource_loss + cycle_w * mean(cycle_error, cycle_class >= 0)
+            + tower_w * mean(tower_error, get("future_lanes_valid"))
+            + spatial_w * mean(spatial_error, get("spatial_valid")))
