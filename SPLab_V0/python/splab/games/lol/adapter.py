@@ -84,6 +84,8 @@ class ArenaSession:
 class Adapter:
     recurrent = True
     fixed_episode_batch = False
+    prefix_public_fields = ENCODER_FIELDS
+    prefix_private_fields = (*ENCODER_FIELDS, "privileged_feat")
     head_names = ("cmd", "dir", "dist")
     bots = BOTS
 
@@ -226,6 +228,21 @@ class Adapter:
     def idle(actions):
         return actions[..., 0] <= int(Cmd.MOVE)
 
+    def extra_metrics(self, current, public, actions):
+        direction, distance = current.heads
+        weights = current.cmd.exp() * direction.active
+        dir_entropy = categorical_entropy(direction.logits)
+        move = weights[..., Cmd.MOVE]
+        skill = weights.clone()
+        skill[..., Cmd.MOVE] = 0
+        cmd, direct = actions[..., 0], actions[..., 1]
+        dist_active = chosen(distance.active, cmd)
+        dist_entropy = categorical_entropy(row(row(distance.logits, cmd), direct))
+        return dict(cond_entropy_cmd=categorical_entropy(current.cmd).mean(),
+                    cond_entropy_move=(dir_entropy[..., Cmd.MOVE] * move).sum() / move.sum().clamp_min(1e-6),
+                    cond_entropy_skill=(dir_entropy * skill).sum() / skill.sum().clamp_min(1e-6),
+                    cond_entropy_dist=(dist_entropy * dist_active).sum() / dist_active.sum().clamp_min(1))
+
     def entropy_barrier(self, tree, alpha: float, *, actions=None):
         direction, distance = tree.heads
         dir_entropy = categorical_entropy(direction.logits)
@@ -264,7 +281,9 @@ class Adapter:
         hp_target, valid = (torch.as_tensor(v[index], device=self.device)[mask]
                             for v in (targets["hp"], targets["hp_valid"]))
         hp_loss = (hp[mask] - hp_target).square()
-        return belief + 0.5 * (hp_loss[:, 0].mean() + (hp_loss[:, 1] * valid).sum() / valid.sum().clamp_min(1))
+        hp_term = 0.5 * (hp_loss[:, 0].mean() + (hp_loss[:, 1] * valid).sum() / valid.sum().clamp_min(1))
+        self.last_aux_metrics = dict(aux_belief_loss=belief.detach(), aux_hp_loss=hp_term.detach())
+        return belief + hp_term
 
     def targets(self, done, hp_after):
         t = np.arange(len(done))[:, None]
