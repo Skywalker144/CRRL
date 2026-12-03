@@ -80,7 +80,8 @@ def test_lol_persistent_rollouts_complete_games_and_render_dashboards(tmp_path):
     main_rows = [r for r in rows if r["phase"] == "main"]
     assert sum(r["episodes"] for r in main_rows) > 0, "LoL persistent streams must finish real duels"
     assert any("kill_rate" in r and "duration" in r and "cmd_move_share" in r for r in main_rows)
-    assert all("actor_value_bce" in r and "env_steps_per_sec" in r for r in main_rows)
+    assert all({"actor_value_bce", "env_steps_per_sec", "sgd_completion", "cond_entropy_move",
+                "aux_belief_loss", "aux_hp_loss"} <= r.keys() for r in main_rows)
     plot_run(out)
     for name in ("training.png", "tactics.png", "league.png"):
         path = out / "plots" / name
@@ -107,7 +108,10 @@ def test_cr_rollout_metrics_and_dashboards(tmp_path):
     rows = [json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines() if line.strip()]
     first = rows[0]
     assert first["episodes"] == 2
-    assert all(k in first for k in ("active_wait", "elixir8_fraction", "at_cap", "draw_rate", "env_steps_per_sec"))
+    assert {"active_wait", "elixir8_fraction", "at_cap", "draw_rate", "env_steps_per_sec",
+            "cond_entropy_cmd", "norm_entropy_pos", "match_duration_s", "card_plays", "sgd_completion"} <= first.keys()
+    assert len(first["card_plays"]) == 8
+    assert 0 <= first["norm_entropy_pos"] <= 1
     plot_run(out)
     for name in ("training.png", "tactics.png", "league.png"):
         path = out / "plots" / name
