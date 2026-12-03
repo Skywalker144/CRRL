@@ -11,9 +11,19 @@ CONFIG_DIR=configs/autoexp_example bash scripts/autoelo.sh
 
 A pair reuses the native opening seed and switches policy seats. Both legs contribute to wins, draws and losses. A draw contributes half a point. Tournaments require compatible simulator rules and can compare different model architectures. The cache key includes checkpoint content, simulator identity, device, precision, seed, pair count and sampling temperature.
 
+CR paired matches use eager inference. A trainer's captured rollout actors stay resident while the match loads and releases its temporary policies.
+
 Bradley–Terry Elo fits counts from the paired games and centers the fitted ratings at 1000. Each pair has a symmetric pseudocount prior. Population payoffs are win scores minus 0.5. Symmetric rates are complementary with a 0.5 diagonal. Projected replicator dynamics time-averages simplex iterates with a configured exploration floor. The HiGHS linear program minimizes the highest payoff available to a pure best response. Reports show the maximum exploit and the symmetric duality gap, which must be smaller than `1e-7` for the exact solve.
 
 AutoElo connects nearby snapshots within arms and snapshots at similar update numbers across arms. It fits one rating scale across that graph. The optional final round robin provides a complete matrix for the population solvers. Results and graphs appear under `autoelo/` next to `PROGRESS.md` and `REPORT.md`. The experiment's matches read only published checkpoints.
+
+## Per-run dashboards
+
+`plots/evaluation.png` tracks fixed-seed bot win rates with 95% Wilson intervals, Global Bradley–Terry Elo, population exploitability and historical checkpoint scores. At each evaluation, the deployed EMA plays up to eight earlier published checkpoints. Selection keeps the earliest checkpoint and the two most recent when the archive exceeds eight, with deterministic geometric strata across the remaining history.
+
+`evaluation/elo_history.json` stores paired W/D/L counts and a global fit anchored at 1000 Elo for the earliest checkpoint in the graph. The fit uses played pairs and an L2 penalty on log strengths. The Elo timeline reflects the latest global fit. At each evaluation node, Nash uses observed half-draw scores and fills unplayed pairs with that node's Bradley–Terry probabilities. The maximum disadvantage compares the latest EMA against every opponent in that population. Mean and lowest historical scores use the actual matches from that evaluation. On `--resume`, missing scheduled evaluations are backfilled from available committed snapshots, using the same content-addressed `match-cache/`.
+
+`plots/training.png` shows optimizer, policy, auxiliary and throughput measurements. `plots/tactics.png` shows game-specific outcomes and tactics. CR tracks per-card plays per learning seat, normalized entropy over legal placements and proximity to visible enemy entities when the spell is ordered. Logged proximity can differ from actual damage. Older metrics files can still render, with unavailable measurements left blank. [Dashboard source](../python/splab/plotting.py)
 
 ## Mixed league diagnostics
 
