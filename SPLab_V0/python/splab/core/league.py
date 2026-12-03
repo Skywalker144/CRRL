@@ -22,7 +22,12 @@ def win_rate(rates, key):
     return (points + 1) / (games + 2)
 
 
-def stratified_pfsp(config, folder, history, rates, rng, limit):
+def pool_summary(history, rates):
+    scores = [win_rate(rates, key) for key in history if rates.get(Path(key).name, (0, 0))[1] > 0]
+    return dict(pfsp_mean=sum(scores) / len(scores), pfsp_min=min(scores)) if scores else {}
+
+
+def _stratified_keys(config, history, rng, limit):
     n = len(history)
     split = min(n, limit)
     if config.strata == "uniform":
@@ -34,11 +39,18 @@ def stratified_pfsp(config, folder, history, rates, rng, limit):
                                  + 1e-9).astype(int) + np.arange(1, split + 1)]
         ends[-1] = n
         bins = [np.arange(lo, hi) for lo, hi in zip(ends, ends[1:])]
-    keys = [history[rng.choice(stratum)] for stratum in bins]
+    return tuple(history[rng.choice(stratum)] for stratum in bins)
+
+
+def _pfsp_roster(config, folder, keys, rates):
     priority = np.array([(1 - win_rate(rates, key)) ** config.pfsp_power
                          + config.pfsp_epsilon for key in keys])
     weights = priority / priority.sum()
     return tuple(Opponent(folder / key, float(w)) for key, w in zip(keys, weights))
+
+
+def stratified_pfsp(config, folder, history, rates, rng, limit):
+    return _pfsp_roster(config, folder, _stratified_keys(config, history, rng, limit), rates)
 
 
 class OpponentPool:
@@ -48,6 +60,8 @@ class OpponentPool:
         self.config, self.folder = settings, folder
         self.history: list[str] = []
         self.rates: dict[str, list[float]] = {}
+        self._roster_keys: tuple[str, ...] = ()
+        self._roster_refresh_at: int = -1
 
     def publish(self, update: int, policy: dict) -> None:
         key = f"{update:08d}-{uuid4().hex}.pt"
@@ -55,18 +69,28 @@ class OpponentPool:
         self.history.append(key)
         self.rates[key] = [0.0, 0]
 
-    def active(self, rng: np.random.Generator) -> tuple[Opponent, ...]:
-        if not self.history or self.config.league_mode == "selfplay":
+    def active(self, rng: np.random.Generator, *, update: int | None = None) -> tuple[Opponent, ...]:
+        mode = self.config.league_mode
+        if not self.history or mode == "selfplay":
             return ()
         n = len(self.history)
-        if self.config.league_mode == "uniform_fsp":
-            # Uniform marginal over the full archive, with bounded residency.
-            keys = [self.history[i] for i in rng.choice(n, min(n, self.config.active_opponents), replace=False)]
-            weights = np.full(len(keys), 1 / len(keys))
+        limit = self.config.active_opponents
+        cache = update is not None and mode in {"stratified_pfsp", "uniform_fsp"}
+        refresh_every = max(1, min(25, self.config.snapshot_every))
+        if (not cache or not self._roster_keys or any(key not in self.history for key in self._roster_keys)
+                or len(self._roster_keys) < min(n, limit) or update - self._roster_refresh_at >= refresh_every):
+            if mode == "uniform_fsp":
+                # Uniform marginal over the full archive, with bounded residency.
+                keys = tuple(self.history[i] for i in rng.choice(n, min(n, limit), replace=False))
+            else:
+                keys = _stratified_keys(self.config, self.history, rng, limit)
+            if cache:
+                self._roster_keys, self._roster_refresh_at = keys, update
         else:
-            return stratified_pfsp(self.config, self.folder, self.history, self.rates, rng,
-                                   self.config.active_opponents)
-        return tuple(Opponent(self.folder / key, float(weight)) for key, weight in zip(keys, weights))
+            keys = self._roster_keys
+        if mode == "uniform_fsp":
+            return tuple(Opponent(self.folder / key, 1 / len(keys)) for key in keys)
+        return _pfsp_roster(self.config, self.folder, keys, self.rates)
 
     def win_rate(self, key: str) -> float:
         return win_rate(self.rates, key)
@@ -75,11 +99,15 @@ class OpponentPool:
         self.rates[key][0] += score
         self.rates[key][1] += 1
 
+    def summary(self) -> dict:
+        return pool_summary(self.history, self.rates)
+
     def state_dict(self) -> dict:
         return dict(history=list(self.history), rates={key: list(value) for key, value in self.rates.items()})
 
     def restore(self, state: dict) -> None:
         self.history, self.rates = list(state["history"]), dict(state["rates"])
+        self._roster_keys, self._roster_refresh_at = (), -1
         if any(not (self.folder / file).is_file() for file in self.history):
             raise RuntimeError(f"Missing league history under {self.folder}")
 
@@ -364,6 +392,7 @@ class MixedLeague(League):
         if role == "main":
             if games:
                 metrics.update(pfsp_score=points / games, pfsp_completed=games)
+            metrics.update(pool_summary(s["archive"], s["rates"]["main"]))
             s["main_diagnostics"] = {k: metrics[k] for k in ("policy_entropy", "emagnet_kl") if k in metrics}
             s["main_diagnostics"]["update"] = s["update"]
             if last or self.trainer.update % self.config.snapshot_every == 0:
