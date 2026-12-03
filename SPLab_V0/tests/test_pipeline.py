@@ -92,6 +92,47 @@ def test_lol_persistent_rollouts_complete_games_and_render_dashboards(tmp_path):
 
 
 @pytest.mark.native_cr
+def test_compact_cr_learner_keeps_masked_policy_and_gradients():
+    from splab.games.cr.adapter import Adapter
+    from splab.profiles import load_profile
+
+    cfg, _ = load_profile("configs/checks/cr_smoke")
+    dense = Adapter(cfg, "cpu")
+    compact = Adapter(replace(cfg, train=replace(cfg.train, compact_learner_entities=True)), "cpu")
+    torch.manual_seed(47)
+    model = dense.model()
+    with closing(dense.session(2, 918)) as session:
+        for _ in range(32):
+            session.step(np.zeros((4, 2), dtype=np.int64))
+        frame = session.observe()
+    def rows(adapter):
+        return adapter.rows([frame], np.zeros(4, dtype=int), np.arange(4), "cpu")[0]
+
+    full, short = rows(dense), rows(compact)
+    assert short["ent"].shape[1] < 48
+    def evaluate(public):
+        cmd, pos, value, mask, aux, shape = model(public, with_aux=True, with_shape=True)
+        loss = (cmd[cmd.isfinite()].square().mean() + pos[pos.isfinite()].square().mean()
+                + value.mean() + shape.mean() + sum(x.square().mean() for x in aux))
+        model.zero_grad(set_to_none=True)
+        loss.backward()
+        return (cmd, pos, value, mask, *aux, shape), [p.grad for p in model.parameters()]
+
+    before, grads = evaluate(full)
+    after, short_grads = evaluate(short)
+    torch.testing.assert_close(before, after, atol=3e-6, rtol=3e-5)
+    torch.testing.assert_close(grads, short_grads, atol=3e-6, rtol=3e-5)
+    # A sparse late ID still contributes to the grid beyond the 48 attention slots.
+    frame.public["ent"][0, 65, 0] = 1
+    sparse = rows(compact)["ent"]
+    assert sparse.shape[1] >= 66 and sparse[0, 65, 0] == 1
+    frame.public["ent"].fill(0)
+    empty = rows(compact)
+    assert empty["ent"].shape[1] > 0
+    assert torch.isfinite(model(empty)[2]).all()
+
+
+@pytest.mark.native_cr
 def test_cr_battlenet_auxiliary_and_target_contract():
     from splab.games.cr.adapter import Adapter, tensors
     from splab.games.cr.battle import AUX_HORIZONS
@@ -144,6 +185,25 @@ def test_cr_training_session_reset_matches_fresh_episode():
             expected = fresh.target_collector.targets(live)
             for key, actual in session.target_collector.targets(live).items():
                 np.testing.assert_array_equal(actual, expected[key])
+
+
+@pytest.mark.gpu
+def test_cr_actor_packet_replaces_padded_rows_and_history_tail():
+    from splab.games.cr.actor import Packet
+
+    data = {"events": np.arange(5 * 2 * 6 * 7, dtype=np.int16).reshape(5, 2, 6, 7),
+            "cards": np.arange(5 * 8, dtype=np.int16).reshape(5, 8)}
+    uniform = np.linspace(0, 1, 10, dtype=np.float32).reshape(5, 2)
+    packet = Packet(data, uniform, 8, 8, torch.device("cuda"))
+    packet.write(data, uniform)
+    torch.cuda.synchronize()
+    data = {"events": data["events"][:3, :, :2], "cards": data["cards"][:3]}
+    packet.write(data, uniform[:3])
+    ids = np.minimum(np.arange(8), 2)
+    expected = np.pad(data["events"][ids], ((0, 0), (0, 0), (0, 6), (0, 0)))
+    np.testing.assert_array_equal(packet.fields["events"].cpu().numpy(), expected)
+    np.testing.assert_array_equal(packet.fields["cards"].cpu().numpy(), data["cards"][ids])
+    np.testing.assert_array_equal(packet.uniforms.cpu().numpy(), np.pad(uniform[:3], ((0, 5), (0, 0))))
 
 
 @pytest.mark.gpu
