@@ -1,5 +1,71 @@
 # CUDA training pipeline
 
+## EMAgnet PFSP profiles
+
+`configs/cr_xbow_emagnet` runs 64 games, two epochs and a minibatch of 512. `configs/lol_aatrox_emagnet` runs 512 games, one epoch and a minibatch of 8192. Both profiles use the production PFSP scheduler. The profiler can set `magnet_warmup = 0` in the measured configuration so the first measured update exercises the EMA reference immediately. The resolved configuration, run journal, per-update measurements and source archive are saved alongside the summary.
+
+```bash
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 /home/sky/miniconda3/envs/pytorch/bin/python scripts/profile_pipeline.py \
+  --config configs/cr_xbow_emagnet --allocator-limit-mib 5400 \
+  --magnet-warmup 0 --warmup 1 --updates 3 --no-evaluation --wall-only \
+  --output "data/pipeline_checks/cr-emagnet-$(date +%Y%m%d-%H%M%S%N)"
+```
+
+Use `configs/lol_aatrox_emagnet` without the allocator override for LoL. Omit `--wall-only` for synchronized subphases covering native environment work, data transfer, actor and opponent inference, packing, recurrent prefixes, frozen forwards and learner forwards. Phase fences perturb overlap, so use wall-only runs for throughput and subphase runs for attribution. PFSP wall time includes checkpoint and policy I/O between measured updates. With `--no-evaluation`, it measures the interval between scheduled evaluations. Each game transition counts once. Peak allocated MiB is the largest live allocation during a measured update. Reserved MiB includes unused blocks held by PyTorch's allocator.
+
+The CR collector keeps one Java vector arena per trainer. Each complete rollout resets the arena, seeds, deck plan, orientations, histories and auxiliary labels using the same seeded draw as a fresh session. The arena is reusable scratch state. The next rollout still derives from the checkpointed RNG and matchmaking state. Sampling stages the action, score estimates and log probabilities in pinned buffers and waits for them together before stepping. CR records privileged targets while inference is in flight, and skips shaping potentials and return targets when the scheduled weight is zero.
+
+CR packs variable-width event history once per rollout and preserves the original maximum history width for each minibatch. During multi-epoch CUDA learning, the first shuffled epoch fills a bounded FP32 host cache for the pre-update policy and frozen reference logits. Later epochs gather those rows in their own shuffled order. The cache retains the log probabilities at their original precision and reuses the legality masks derived from the current observation. The host cache is capped at 3 GiB and exists only for the current update. Step-cadence EMAgnet still evaluates its evolving reference at every optimizer step.
+
+LoL gathers valid recurrent prefix rows once per minibatch. The current, old and magnet policies each rebuild their own hidden state using that packed input and the same episode boundaries. Training gathers active learner positions by their integer row coordinates, in the same time-major order as the boolean mask. The post-update stream refresh packs only live episode prefixes before transfer.
+
+### Wall-clock throughput on the RTX 5080
+
+The reference and current runs use the same original learning batches, seed and active EMAgnet settings. Each excludes the first update and measures three CR updates or four LoL updates. CR runs with the 5,400 MiB allocator limit. Update rates include the ordinary PFSP journal and checkpoint writes. CR plays complete episodes, so episode lengths affect the number of steps in each update. [Wall-clock comparison and source evidence](../data/pipeline_emagnet_5080/wall-comparison.json)
+
+| Profile | Sample ms | Train ms | Total ms | Env steps/s | Updates/h | Peak allocated / reserved MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CR reference | 11,691 | 41,985 | 53,808 | 1,100 | 66.90 | 4,248 / 5,012 |
+| CR current | 11,164 | 33,049 | 44,364 | 1,294 | 81.15 | 4,249 / 5,084 |
+| LoL reference | 975 | 2,125 | 3,195 | 20,511 | 1,126.70 | 3,830 / 4,244 |
+| LoL current | 973 | 1,952 | 3,020 | 21,704 | 1,192.22 | 3,841 / 4,242 |
+
+### Synchronized phases on the RTX 5080
+
+These diagnostic runs use seed 7301, BF16, active EMAgnet, two OpenMP and MKL threads, and a 5,400 MiB CUDA allocator limit for CR. The effective simulator thread counts are eight for CR and sixteen for LoL. The table excludes the warmup update and averages the next two CR updates and four LoL updates. Native environment time includes reset, stepping and observation packing. The CR reference also records auxiliary labels during observation. The current collector records those labels under other sampling work. Packing covers the separately instrumented row and target hooks.
+
+| Profile | Env ms | Actor + opponent ms | H2D ms | Packing ms | Recurrent prefixes ms | Frozen forwards ms | Learner forward ms | Sample ms | Train ms | Total ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| CR reference | 5,163 | 6,451 | 403 | 849 | — | 16,429 | 8,220 | 12,301 | 42,944 | 55,391 |
+| CR current | 5,033 | 6,238 | 386 | 447 | — | 8,091 | 8,192 | 12,267 | 35,171 | 47,577 |
+| LoL reference | 93 | 745 | 177 | 246 | 736 | 271 | 138 | 1,044 | 2,129 | 3,274 |
+| LoL current | 79 | 745 | 152 | 118 | 724 | 271 | 137 | 1,030 | 1,971 | 3,111 |
+
+The synchronized runs retain per-update measurements and the effective profiles. [Detailed CR reference](../data/pipeline_emagnet_5080/detail-before-cr/summary.json) · [Detailed CR current](../data/pipeline_emagnet_5080/detail-after-cr/summary.json) · [Detailed LoL reference](../data/pipeline_emagnet_5080/detail-before-lol/summary.json) · [Detailed LoL current](../data/pipeline_emagnet_5080/detail-after-lol/summary.json)
+
+### CUDA numerical checks
+
+The five full-size LoL updates at seed 7301 retained identical learner decisions, SGD counts and RNG states. The maximum learner weight difference was `1.49e-8`. The largest critic weight difference was `3.73e-9`. [LoL checkpoint comparison](../data/pipeline_emagnet_5080/lol-full-parity.json)
+
+The seeded CR check uses six games, minibatch 128, two epochs and active EMAgnet. It compares the same initialization and seed with deterministic warn-only mode. Adaptive pooling and memory-efficient attention emit warnings for CUDA backward. The first update produced 11,475 learner decisions and 180 SGD steps in both runs. Loss differed by `5.43e-7`, anchor KL by `8.36e-7`, and the final learner weights by `1.77e-6` RMS with a maximum of `1.97e-4`. Bypassing the replay cache matched the reference checkpoint bit-for-bit. [CR first update comparison](../data/pipeline_emagnet_5080/validation/cr-first-update.json) · [Cache ablation](../data/pipeline_emagnet_5080/validation/cr-without-cache.json)
+
+The cache audit compares the same rows against fresh frozen forwards in twelve second-epoch minibatches. Legal supports and command logs matched exactly. Position log probabilities differed by at most `5.04e-4` with a mean absolute difference of `8.48e-7`. The maximum absolute difference in minibatch mean KL was `2.21e-10`. First- and second-epoch shuffles can give the same row different BF16 forward shapes. The replay storage itself retains FP32. [CR cached distribution audit](../data/pipeline_emagnet_5080/validation/cr-after/cache-audit.jsonl)
+
+In the reduced CR check, two uninterrupted updates and two updates split across fresh processes produced identical checkpoint state. The current code also resumed a checkpoint produced by the reference implementation. LoL resumed one reference checkpoint with each implementation. Learner, critic, policy, magnet and RNG states matched exactly, with optimizer differences below `1e-10`. Across processes, LoL restores training and RNG state and starts fresh simulator episodes. The validation processes checked simulator import isolation, and the complete suite passed 175 tests. [CR continuation](../data/pipeline_emagnet_5080/validation/cr-resume.json) · [LoL resume comparison](../data/pipeline_emagnet_5080/validation/lol-resume.json) · [Pytest log](../data/pipeline_emagnet_5080/pytest.log)
+
+### Larger minibatches on the RTX 5080
+
+These allocator checks each exercise one cold update with active EMAgnet and the default game count. Both candidates ran out of memory under the 5,400 MiB cap and completed with the full device allocator budget. Changing the optimizer minibatch also changes the SGD schedule, so the figures describe capacity and short-run performance for separate profiles.
+
+| Profile / candidate minibatch | Uncapped update ms | Uncapped peak allocated / reserved MiB |
+| --- | ---: | ---: |
+| CR / 1024 | 50,726 | 4,617 / 5,560 |
+| LoL / 16384 | 3,276 | 7,522 / 9,126 |
+
+Each profile retains its original minibatch. Direct 5090 measurements for these PFSP profiles are pending. [CR capped](../data/pipeline_emagnet_5080/cr-large-cap/failure.json) · [CR full budget](../data/pipeline_emagnet_5080/cr-large-full/summary.json) · [LoL capped](../data/pipeline_emagnet_5080/lol-large-cap/failure.json) · [LoL full budget](../data/pipeline_emagnet_5080/lol-large-full/summary.json)
+
+## Mixed-league host profiles
+
 The host profiles inherit the Aatrox and X-Bow mixed leagues. Each preserves the base profile's game count, minibatch, rollout horizon, BPTT, RIPO objective and EMAgnet schedule. The counterfactual regret weight is zero. Concurrency settings below use games / simulator threads / optimizer minibatch. Each host profile has its own default output directory.
 
 With only update-boundary fences, LoL at 512/12/8192 measured 24,212 → 31,630 steps/s (+30.6%) and CR at 64/8/256 measured 2,289 → 2,414 steps/s (+5.5%). Before any trainer edits, the first detailed-clock baselines were 23,409.65 and 2,195.90 steps/s respectively. The CR boundary-only pair used `CUBLAS_WORKSPACE_CONFIG=:4096:8` on both implementations. The table remeasures that archived source with the final phase clock. The local evidence directories retain individual updates, configurations and source archives. [Measurement index](../data/pipeline_wave4/evidence.json)
@@ -19,7 +85,7 @@ Local measurements use the Core Ultra 7 265K (20 physical cores), 46 GiB RAM, RT
 
 The original CR learner exhausted the 5,400 MiB allocator budget during its first forward at minibatch 1024. The 256-row pair holds the game count, seed, network and optimizer minibatch fixed. The 1024-row result measures the shipped optimizer batch with activation recomputation. PyTorch's peak allocated bytes and peak reserved bytes are separate measurements. The resident CUDA process also uses memory outside the allocator.
 
-The shipped magnet activates after a role has completed its first 50 updates. The following diagnostic profiles set only `magnet_warmup = 0` in an isolated profile. These runs exercise the KL, optimizer and magnet update together during the measured rotation.
+`magnet_warmup` counts completed updates per learner role. The diagnostic profiles below use `magnet_warmup = 0` to exercise the KL, optimizer and magnet update together during the measured rotation.
 
 | Profile / implementation | Env step | H2D | Actor infer | Opponent infer | GAE / pack | Learner step | Other | Total ms | Env steps/s | Updates/h | Peak allocated MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
