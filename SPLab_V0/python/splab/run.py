@@ -234,7 +234,7 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
                                              historical_ratio=config.selfplay.historical_ratio),
                                elapsed=elapsed())
                     if games:
-                        row["pfsp_score"] = points / games
+                        row.update(pfsp_score=points / games, pfsp_completed=games)
                     row.update(pool.summary())
                     if mode != "selfplay" and trainer.update % config.selfplay.snapshot_every == 0:
                         pool.publish(trainer.update, trainer.policy())
