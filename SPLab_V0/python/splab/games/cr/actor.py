@@ -46,11 +46,12 @@ def policy_step(model, z, u, bf16=True):
 
 
 class Packet:
-    def __init__(self, z, u, bucket, device):
+    def __init__(self, z, u, bucket, rows, device):
         slices = {}
         offset = 0
         for key, v in {**z, "uniforms": u}.items():
             shape = list(v.shape)
+            shape[0] = rows
             if key == "events":
                 shape[2] = bucket
             offset = (offset + 7) // 8 * 8
@@ -69,14 +70,17 @@ class Packet:
         self.graph = None
 
     def write(self, z, u):
+        rows = len(u)
         for k, v in z.items():
+            dest = self.arrays[k]
             if k == "events":
                 n = v.shape[2]
-                self.arrays[k][:, :, :n] = v
-                self.arrays[k][:, :, n:] = 0
-            else:
-                self.arrays[k][:] = v
-        self.arrays["uniforms"][:] = u
+                dest[:, :, n:] = 0
+                dest = dest[:, :, :n]
+            dest[:rows] = v
+            dest[rows:] = v[-1:]
+        self.arrays["uniforms"][:rows] = u
+        self.arrays["uniforms"][rows:] = 0
         self.gpu.copy_(self.host, non_blocking=True)
 
 
@@ -92,19 +96,20 @@ class Actor:
         self.packets = {}
         self.capture_s = 0.0
 
-    def __call__(self, z, u):
+    def __call__(self, z, u, *, padded_rows=None):
         if self.device.type == "cpu":
             return policy_step(self.model, {k: torch.from_numpy(v) for k, v in z.items()},
                                torch.from_numpy(u), self.bf16)
         n = z["events"].shape[2]
         bucket = event_bucket(n)
-        key = (len(u), bucket, u.shape[1])
+        rows = len(u) if padded_rows is None else padded_rows
+        key = (rows, bucket, u.shape[1])
         if key not in self.packets:
-            self.packets[key] = Packet(z, u, bucket, self.device)
+            self.packets[key] = Packet(z, u, bucket, rows, self.device)
         p = self.packets[key]
         p.write(z, u)
         if not self.graphs:
-            return policy_step(self.model, p.fields, p.uniforms, self.bf16)
+            return tuple(x[:len(u)] for x in policy_step(self.model, p.fields, p.uniforms, self.bf16))
         if p.graph is None:
             begin = time.perf_counter()
             stream = self.stream
@@ -123,4 +128,4 @@ class Actor:
             self.capture_s += time.perf_counter() - begin
         p.graph.replay()
         # The rollout consumes these outputs before the next packet reuses the pool.
-        return p.out
+        return tuple(x[:len(u)] for x in p.out)
