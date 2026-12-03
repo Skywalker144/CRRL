@@ -138,6 +138,7 @@ class Train:
     shape_hold_updates: int = field(default=0, kw_only=True)
     shape_decay_updates: int = field(default=0, kw_only=True)
     ema_warmup: bool = field(default=False, kw_only=True)
+    event_lambdas: tuple[float, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -200,7 +201,7 @@ class Config:
                 del settings[key]
         for name, defaults in OPTIONAL_FIELDS.items():
             for key, default in defaults.items():
-                if data[name][key] == default:
+                if getattr(getattr(self, name), key) == default:
                     del data[name][key]
         return data
 
@@ -367,6 +368,8 @@ class Config:
                         t.lr_hold_updates) >= 0, "Invalid training sizes, rates or weights")
         require(all(0 <= x <= 1 for x in (t.lr_floor, t.lambda_v, t.lambda_a, t.shape_gamma, t.policy_ema)),
                 "Expected training fractions in [0, 1]")
+        require(len(t.event_lambdas) in (0, 2) and all(0 <= x <= 1 for x in t.event_lambdas),
+                "event_lambdas must be empty or contain idle and active fractions in [0, 1]")
         require(min(t.kl_target_low, t.kl_target_high) >= 0
                 and (t.kl_target_high == 0 or t.kl_target_low <= t.kl_target_high), "Invalid KL targets")
         require(t.kl_lr_up >= 1 and 0 < t.kl_lr_down <= 1, "Invalid KL learning rate multipliers")
