@@ -74,14 +74,14 @@ class BattleNet(nn.Module):
         return 0.01 if self.game_prior else 0.0
 
     def __init__(self, vocab, scalars, width, layers, heads, static_dim, *,
-                 game_prior=False, auxiliary=True):
+                 game_prior=False, auxiliary=True, wait_reference=0.93):
         super().__init__()
         if width % heads or layers < 1:
             raise ValueError("incompatible attention shape")
         self.width = width
         self.game_prior = game_prior
         self.auxiliary = auxiliary
-        self.wait_reference = 0.93 if game_prior else None
+        self.wait_reference = wait_reference if game_prior else None
         self.register_buffer("slot_floor", torch.tensor(self._initial_slot_floor(), dtype=torch.float32))
         emb = 24 + static_dim
         self.register_buffer("card_static", torch.zeros(vocab + 1, static_dim))
