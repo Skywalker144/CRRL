@@ -23,6 +23,11 @@ def frozen_copy(model):
     return reference
 
 
+@torch.no_grad()
+def blend_parameters(target: nn.Module, source: nn.Module, tau: float) -> None:
+    torch._foreach_lerp_(list(target.parameters()), list(source.parameters()), tau)
+
+
 class Magnet:
     def __init__(self, config: SelfPlay, folder: Path, make_model: Callable, *, defer_cleanup=False):
         self.config = config
@@ -80,19 +85,14 @@ class Magnet:
             self.anchor = frozen_copy(model)
             self.age = update
         elif mode == "rnad" and update - self.age >= cfg.stage_updates:
-            self.blend(model, cfg.rnad_alpha)
+            blend_parameters(self.anchor, model, cfg.rnad_alpha)
             self.age = update
         return (self.anchor,)
-
-    @torch.no_grad()
-    def blend(self, model: nn.Module, tau: float) -> None:
-        for reference, parameter in zip(self.anchor.parameters(), model.parameters(), strict=True):
-            reference.lerp_(parameter, tau)
 
     def advance(self, model: nn.Module, interval: str) -> None:
         if (self.anchor is not None and self.config.magnet_mode.startswith("emagnet_")
                 and self.config.magnet_ema_interval == interval):
-            self.blend(model, self.config.magnet_tau)
+            blend_parameters(self.anchor, model, self.config.magnet_tau)
 
     def coefficient(self, update: int, anchor_kl: float = 0.0) -> float:
         cfg = self.config
