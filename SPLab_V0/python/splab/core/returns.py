@@ -3,18 +3,22 @@
 import numpy as np
 
 
-def lambda_returns(values: np.ndarray, rewards: np.ndarray, done: np.ndarray, lam: float,
+def lambda_returns(values: np.ndarray, rewards: np.ndarray, done: np.ndarray, lam: float | np.ndarray,
                    *, gamma: float = 1.0) -> np.ndarray:
-    """Dense reward λ-return; terminal values are never bootstrapped."""
+    """Dense reward λ-return with a scalar or one λ per transition."""
+    per_step = np.ndim(lam) > 0
+    if per_step and np.shape(lam) != rewards.shape:
+        raise ValueError("Per-transition lambda must match rewards.shape")
     result = np.empty_like(rewards, dtype=np.float32)
     carry = values[-1].copy()
     for t in range(len(rewards) - 1, -1, -1):
-        carry = rewards[t] + gamma * np.where(done[t], 0.0, (1 - lam) * values[t + 1] + lam * carry)
+        weight = lam[t] if per_step else lam
+        carry = rewards[t] + gamma * np.where(done[t], 0.0, (1 - weight) * values[t + 1] + weight * carry)
         result[t] = carry
     return result
 
 
-def gae(values: np.ndarray, rewards: np.ndarray, done: np.ndarray, lam: float,
+def gae(values: np.ndarray, rewards: np.ndarray, done: np.ndarray, lam: float | np.ndarray,
         *, gamma: float = 1.0) -> np.ndarray:
     return lambda_returns(values, rewards, done, lam, gamma=gamma) - values[:-1]
 
