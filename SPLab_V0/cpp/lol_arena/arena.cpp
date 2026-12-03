@@ -1818,9 +1818,9 @@ void Game::observe(int i, bool mirror, Observation out) const {
     };
     gather(current,i,0,t);
     if (enemy_seen) gather(past,1-i,1,old);
-    int used = std::min(count,max_entities);
+    int used = std::min(count,out.entity_capacity);
     std::partial_sort(nearest.begin(),nearest.begin()+used,nearest.begin()+count);
-    for (int k = 0; k < max_entities; ++k) {
+    for (int k = 0; k < out.entity_capacity; ++k) {
         auto* feat = out.entity_feat+k*entity_fields.size();
         auto* cats = out.entity_cats+k*entity_categories.size();
         out.entity_mask[k] = k < used;

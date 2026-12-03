@@ -273,6 +273,7 @@ struct Observation {
     float* privileged_feat;
     float* belief_target;
     std::uint8_t* belief_cast;
+    int entity_capacity;
 };
 
 class Game {

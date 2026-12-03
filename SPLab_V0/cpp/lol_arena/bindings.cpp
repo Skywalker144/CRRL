@@ -478,22 +478,24 @@ struct ObservationArrays {
     std::vector<py::ssize_t> shape;
 
     py::ssize_t globals;
-    ObservationArrays(std::vector<py::ssize_t> leading, bool privileged, bool bushes)
+    ObservationArrays(std::vector<py::ssize_t> leading, bool privileged, bool bushes, int entities=max_entities)
         : shape(std::move(leading)), globals(global_fields.size()+(bushes ? vision_fields.size() : 0)) {
+        if (entities < 1 || entities > max_entities) throw std::invalid_argument("invalid observation entity capacity");
         rows = {
             field<float>("global_feat",{globals}),
             field<std::uint8_t>("global_cats",{global_categories.size()}),
             field<float>("fighter_feat",{2,fighter_fields.size()}),
             field<std::uint8_t>("fighter_cats",{2,fighter_categories.size()}),
-            field<float>("entity_feat",{max_entities,entity_fields.size()}),
-            field<std::uint8_t>("entity_cats",{max_entities,entity_categories.size()}),
-            field<bool>("entity_mask",{max_entities}),
+            field<float>("entity_feat",{entities,entity_fields.size()}),
+            field<std::uint8_t>("entity_cats",{entities,entity_categories.size()}),
+            field<bool>("entity_mask",{entities}),
             field<bool>("legal_cmd",{num_cmds}),
             field<bool>("uses_dir",{num_cmds}),
             field<bool>("uses_dist",{num_cmds}),
             privileged ? field<float>("privileged_feat",{privileged_fields.size()}) : nullptr,
             privileged ? field<float>("belief_target",{belief_fields.size()}) : nullptr,
             privileged ? field<std::uint8_t>("belief_cast",{1}) : nullptr,
+            entities,
         };
     }
 
@@ -511,11 +513,12 @@ struct ObservationArrays {
         return {
             rows.global_feat+row*globals,rows.global_cats+row*global_categories.size(),
             rows.fighter_feat+2*row*fighter_fields.size(),rows.fighter_cats+2*row*fighter_categories.size(),
-            rows.entity_feat+row*max_entities*entity_fields.size(),rows.entity_cats+row*max_entities*entity_categories.size(),
-            rows.entity_mask+row*max_entities,rows.legal_cmd+row*num_cmds,rows.uses_dir+row*num_cmds,rows.uses_dist+row*num_cmds,
+            rows.entity_feat+row*rows.entity_capacity*entity_fields.size(),rows.entity_cats+row*rows.entity_capacity*entity_categories.size(),
+            rows.entity_mask+row*rows.entity_capacity,rows.legal_cmd+row*num_cmds,rows.uses_dir+row*num_cmds,rows.uses_dist+row*num_cmds,
             rows.privileged_feat ? rows.privileged_feat+row*privileged_fields.size() : nullptr,
             rows.belief_target ? rows.belief_target+row*belief_fields.size() : nullptr,
             rows.belief_cast ? rows.belief_cast+row : nullptr,
+            rows.entity_capacity,
         };
     }
 };
@@ -617,8 +620,8 @@ struct Batch {
         if (seeds.size()!=games.size()) throw std::invalid_argument("expected one seed per environment");
         for (int k=0;k<n;++k) reset(k,seeds[k]);
     }
-    py::dict observe(bool privileged = false) const {
-        ObservationArrays out({n,2},privileged,c.enable_bushes);
+    py::dict observe(bool privileged, int entities) const {
+        ObservationArrays out({n,2},privileged,c.enable_bushes,entities);
         {
             py::gil_scoped_release unlock;
             #pragma omp parallel for num_threads(threads) if(n>=64)
@@ -796,8 +799,8 @@ PYBIND11_MODULE(_arena,m) {
         .def(py::init<const py::object&,int,std::uint64_t,int,bool,bool>(),"spec"_a,"count"_a,"seed"_a=0,"threads"_a=8,"mirror"_a=true,"swap"_a=true)
         .def("duel",[](const Batch& v,std::size_t i) { return Duel(v.roster,v.games.at(i),v.mirror.at(i)==2); })
         .def("seeds",&Batch::seeds)
-        .def("observe",[](const Batch& v) { return v.observe(); })
-        .def("observe_privileged",[](const Batch& v) { return v.observe(true); })
+        .def("observe",[](const Batch& v,int entities) { return v.observe(false,entities); },"entities"_a=max_entities)
+        .def("observe_privileged",[](const Batch& v,int entities) { return v.observe(true,entities); },"entities"_a=max_entities)
         .def("advance",&Batch::advance,"actions"_a,"seat_stats"_a=false)
         .def("state",&Batch::state)
         .def("restore",&Batch::load);
