@@ -315,9 +315,10 @@ def create_app(root, device, spec_path=SPEC, assets=LOCAL_ASSETS):
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=4096)
         await ws.prepare(request)
         match = None
+        waiting = False
         deadline = 0.
         while not ws.closed:
-            live = match and not match.frames[-1]["done"]
+            live = bool(match and not waiting and not match.frames[-1]["done"])
             timeout = max(.0001, deadline-time.monotonic()) if live else None
             try:
                 msg = await ws.receive(timeout=timeout)
@@ -344,13 +345,24 @@ def create_app(root, device, spec_path=SPEC, assets=LOCAL_ASSETS):
                     seed = int(data["seed"]) if "seed" in data else secrets.randbits(32)
                     if not 0 <= seed < 2**32:
                         raise ValueError("种子超出范围")
+                    hold = bool(data.get("hold", False))
                     match = Match(spec, model, catalog.device, seed, temperature, speed, bf16, key)
                     arena = match.spec["arena"]
-                    deadline = time.monotonic() + 1/(speed*arena["hz"])
+                    waiting = hold
+                    deadline = 0. if waiting else time.monotonic() + 1/(speed*arena["hz"])
                     await ws.send_json({"type": "start", "frame": match.live_frame(match.frames[0]), "seed": seed,
-                                        "delay_ms": round(1000*arena["delay_ticks"]/arena["hz"])})
-                elif mode == "input" and live:
-                    match.queue_input(data)
+                                        "delay_ms": round(1000*arena["delay_ticks"]/arena["hz"]), "waiting": waiting})
+                elif mode == "begin" and match and not match.frames[-1]["done"]:
+                    if waiting:
+                        waiting = False
+                        arena = match.spec["arena"]
+                        deadline = time.monotonic() + 1/(match.speed*arena["hz"])
+                        await ws.send_json({"type": "began"})
+                elif mode == "input":
+                    if live:
+                        match.queue_input(data)
+                    elif not (match and waiting):
+                        raise ValueError("当前没有可操作的对局")
                 elif mode == "save" and match:
                     name = f"human/replays/duel-{time.time_ns()}.json"
                     await asyncio.to_thread(write_json, catalog.root/name, match.recording())
