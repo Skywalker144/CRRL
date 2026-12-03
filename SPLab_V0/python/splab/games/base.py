@@ -19,6 +19,11 @@ ArrayFields = dict[str, np.ndarray]
 TensorFields = dict[str, Tensor]
 
 
+def to_device(array, device):
+    """Queue a host input on the consuming stream without a fence between fields."""
+    return torch.as_tensor(array).to(device, non_blocking=True)
+
+
 @dataclass
 class Observation:
     public: ArrayFields
@@ -59,20 +64,23 @@ class RolloutFrames(tuple):
         return self.padded_columns[cache_key]
 
 
-def frame_rows(frames, times, seats, device, *, padded=None):
+def frame_rows(frames, times, seats, device, *, padded=None, prepare_field=None):
     """Gather in minibatch order and pad ragged fields to the selected frames' maximum."""
     if not isinstance(frames, RolloutFrames):
         frames = RolloutFrames(frames)
     def gather(key, column):
         if isinstance(column, np.ndarray):
-            return torch.as_tensor(column[times, seats], device=device)
+            array = column[times, seats]
+            if prepare_field is not None and key == prepare_field[0]:
+                array = prepare_field[1](array)
+            return to_device(array, device)
         if padded is None or key != padded[0]:
             raise ValueError(f"Inconsistent rollout shapes for fixed-width field {key}")
         axis = padded[1]
         values, widths = frames.padded_column(key, column, axis)
         index = [times, seats, *([slice(None)] * (values.ndim - 2))]
         index[axis + 1] = slice(int(widths[times].max()))
-        return torch.as_tensor(values[tuple(index)], device=device)
+        return to_device(values[tuple(index)], device)
 
     public, private = frames.columns
     return ({key: gather(key, column) for key, column in public.items()},
