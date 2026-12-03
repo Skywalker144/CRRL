@@ -16,7 +16,7 @@ from torch.nn import functional as F
 
 from ..config import Config
 from ..games import get_adapter
-from ..games.base import GameAdapter, RolloutBatch, RolloutFrames
+from ..games.base import GameAdapter, RolloutBatch, RolloutFrames, to_device
 from ..provenance import cpu_state, load
 from . import magnets, regularizers, returns, surrogates
 from .action_space import chain_kl
@@ -216,7 +216,7 @@ class Trainer:
                 order = self.adapter.prefix_order(stream.age[group])
                 rows = group[order.seats.numpy()]
                 times = order.times.numpy()
-                obs = {key: torch.as_tensor(values[rows, times], device=self.device)
+                obs = {key: to_device(values[rows, times], self.device)
                        for key, values in prefix.items()}
                 state[:, :, group] = self.adapter.rehydrate(model, order, obs)
 
@@ -447,7 +447,11 @@ class Trainer:
         transfers = _RolloutTransfers(self.device, rows, len(adapter.head_names),
                                       behavior=vtrace, shaping=shape_w > 0)
         record_targets = getattr(session, "record_targets", None)
-        with (nullcontext(session) if persistent or new_episode_session is not None else closing(session)):
+        # Keep recurrent autocast weight casts alive across decisions. The adapter's
+        # nested scopes still select the exact operations which run under BF16.
+        cast_scope = (torch.autocast("cuda", enabled=False)
+                      if adapter.recurrent and self.device.type == "cuda" and train.bf16 else nullcontext())
+        with cast_scope, (nullcontext(session) if persistent or new_episode_session is not None else closing(session)):
             steps = adapter.max_steps if complete_games else train.rollout_steps
             for t in range(steps):
                 frame = (session.observe(training=True) if record_targets is None
@@ -477,7 +481,11 @@ class Trainer:
                         # A duplicate roster entry can reuse the same pinned actor input.
                         transfers.wait()
                     seen_actors.add(model)
-                    state = hidden[:, :, seats] if hidden is not None else None
+                    if hidden is not None:
+                        state_seats = to_device(seats, self.device)
+                        state = hidden[:, :, state_seats]
+                    else:
+                        state = None
                     out = adapter.act(model, take_fields(frame.public, seats), state, self.generator,
                                       train.behavior_temperature)
                     positions = slice(offset, offset + len(seats))
@@ -490,13 +498,13 @@ class Trainer:
                     if not self.privileged_value:
                         transfers.send("value", positions, out.value)
                     if hidden is not None:
-                        hidden[:, :, seats] = out.state
+                        hidden[:, :, state_seats] = out.state
                     has_shape = shape is not None and out.shape is not None
                     if has_shape:
                         transfers.send("shape", positions, out.shape)
                     staged.append((seats, positions, out.behavior_logp is not None, has_shape))
                 if self.privileged_value:
-                    private = {k: torch.as_tensor(v, device=self.device)[None] for k, v in frame.private.items()}
+                    private = {k: to_device(v, self.device)[None] for k, v in frame.private.items()}
                     logits, critic_state = adapter.critic_value(self.critic, private, critic_state)
                     transfers.send("value", slice(None), logits[0].sigmoid())
                 if record_targets is not None:
@@ -518,9 +526,9 @@ class Trainer:
                 if vtrace:
                     behavior_terms.append(behavior)
                 if reference is not None:
-                    obs = {k: torch.as_tensor(v, device=self.device) for k, v in frame.public.items()}
-                    action = torch.as_tensor(step_actions, device=self.device)
-                    log_ratio = torch.as_tensor(logp.sum(-1), device=self.device)
+                    obs = {k: to_device(v, self.device) for k, v in frame.public.items()}
+                    action = to_device(step_actions, self.device)
+                    log_ratio = to_device(logp.sum(-1), self.device)
                     if adapter.recurrent:
                         obs = {k: v[None] for k, v in obs.items()}
                         action = action[None]
@@ -582,11 +590,11 @@ class Trainer:
                 probs.append(np.zeros(rows, dtype=np.float32))
             else:
                 last = session.observe(training=True)
-                obs = {k: torch.as_tensor(v, device=self.device)[None] for k, v in last.public.items()}
                 if self.privileged_value:
-                    private = {k: torch.as_tensor(v, device=self.device)[None] for k, v in last.private.items()}
+                    private = {k: to_device(v, self.device)[None] for k, v in last.private.items()}
                     logits, _ = adapter.critic_value(self.critic, private, critic_state)
                 else:
+                    obs = {k: to_device(v, self.device)[None] for k, v in last.public.items()}
                     logits = adapter.forward(self.net, obs, hidden).value
                 probs.append(logits[0].sigmoid().cpu().numpy())
             if shape_w > 0:
@@ -730,7 +738,7 @@ class Trainer:
         public, private = rollout.frames.columns
 
         def gather(fields, keys):
-            return {key: torch.as_tensor(fields[key][index], device=self.device) for key in keys}
+            return {key: to_device(fields[key][index], self.device) for key in keys}
 
         return (eligible, order, gather(public, self.adapter.prefix_public_fields),
                 gather(private, self.adapter.prefix_private_fields) if self.critic is not None else None)
@@ -810,13 +818,13 @@ class Trainer:
                 index = (times, seats)
                 public, private = adapter.rows(rollout.frames, times, seats, self.device)
                 if adapter.recurrent:
-                    selected = tuple(torch.as_tensor(indices, device=self.device) for indices in np.nonzero(mask))
+                    selected = tuple(to_device(indices, self.device) for indices in np.nonzero(mask))
                     active_index = times[mask], seats[mask]
                 else:
                     selected, active_index = slice(None), index
 
                 def data(array):
-                    return torch.as_tensor(array[active_index], device=self.device)
+                    return to_device(array[active_index], self.device)
 
                 with torch.no_grad():
                     inputs = self._prefix_inputs(rollout, prefix) if prefix is not None else None
@@ -874,14 +882,15 @@ class Trainer:
                 else:
                     examples = [rollout.search_targets.get(key) for key in zip(*active_index)]
                     policy_loss = cfg.search_policy_weight * search_cross_entropy(current, examples)
-                actor_value_loss = F.binary_cross_entropy_with_logits(pred.value[selected], data(rollout.targets))
+                value_target = data(rollout.targets)
+                actor_value_loss = F.binary_cross_entropy_with_logits(pred.value[selected], value_target)
                 value_loss = actor_value_loss
                 priv_value_loss = None
                 q_loss = cf_loss = None
                 if self.critic is not None:
                     privileged, command_logits = adapter.training_critic(self.critic, private, critic_hidden, pred)
                     if privileged is not None:
-                        priv_value_loss = F.binary_cross_entropy_with_logits(privileged[selected], data(rollout.targets))
+                        priv_value_loss = F.binary_cross_entropy_with_logits(privileged[selected], value_target)
                         value_loss = value_loss + priv_value_loss
                     if command_logits is not None:
                         q = command_logits[selected].sigmoid()
