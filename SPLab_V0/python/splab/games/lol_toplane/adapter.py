@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from ...core.action_space import ActionTree, Head, row
-from ..base import Observation, PolicyOutput, Prediction, Transition
+from ..base import Observation, PolicyOutput, Prediction, RolloutFrames, Transition, to_device
 from . import Batch, Cmd, DT
 from . import bots
 from .net import Policy, PrivilegedCritic
@@ -56,7 +56,7 @@ def _sample(tree, generator, greedy):
 
 
 def _tensors(fields, device):
-    return {k: torch.as_tensor(v, device=device) for k, v in fields.items()}
+    return {k: to_device(v, device) for k, v in fields.items()}
 
 
 class Adapter:
@@ -149,26 +149,28 @@ class Adapter:
 
     @staticmethod
     def rows(frames, times, seats, device):
-        # Frames at different wave numbers can have different padding widths.
-        def gather(attribute):
-            source = [getattr(frame, attribute) for frame in frames]
+        if not isinstance(frames, RolloutFrames):
+            frames = RolloutFrames(frames)
+
+        def gather(columns):
             result = {}
-            steps = np.unique(times)
-            for key, example in source[steps[0]].items():
-                tail = example.shape[1:]
-                if key in ("entities", "entity_mask"):
-                    tail = (max(source[t][key].shape[1] for t in steps), *tail[1:])
-                out = np.zeros((*times.shape, *tail), dtype=example.dtype)
-                for t in steps:
-                    take = times == t
-                    part = source[t][key][seats[take]]
-                    if key in ("entities", "entity_mask"):
-                        out[take, :part.shape[1]] = part
-                    else:
-                        out[take] = part
-                result[key] = torch.as_tensor(out, device=device)
+            for key, column in columns.items():
+                if isinstance(column, np.ndarray):
+                    out = column[times, seats]
+                else:
+                    if key not in ("entities", "entity_mask"):
+                        raise ValueError(f"Inconsistent rollout shapes for fixed-width field {key}")
+                    # Allocate the entity width for this minibatch's waves only.
+                    rows = [column[t][s] for t, s in zip(times.flat, seats.flat, strict=True)]
+                    width = max(len(row) for row in rows)
+                    out = np.zeros((len(rows), width, *rows[0].shape[1:]), dtype=rows[0].dtype)
+                    for dest, row in zip(out, rows, strict=True):
+                        dest[:len(row)] = row
+                    out = out.reshape(*times.shape, *out.shape[1:])
+                result[key] = to_device(out, device)
             return result
-        return gather("public"), gather("private")
+        public, private = frames.columns
+        return gather(public), gather(private)
 
     @staticmethod
     def idle(actions):
