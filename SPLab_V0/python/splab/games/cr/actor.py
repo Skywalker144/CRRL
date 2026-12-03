@@ -86,6 +86,9 @@ class Actor:
         self.device = device
         self.graphs = graphs
         self.bf16 = bf16
+        capture = self.graphs and self.device.type == "cuda"
+        self.pool = torch.cuda.graphs.graph_pool_handle() if capture else None
+        self.stream = torch.cuda.Stream(device=self.device) if capture else None
         self.packets = {}
         self.capture_s = 0.0
 
@@ -104,15 +107,20 @@ class Actor:
             return policy_step(self.model, p.fields, p.uniforms, self.bf16)
         if p.graph is None:
             begin = time.perf_counter()
-            stream = torch.cuda.Stream(device=self.device)
-            stream.wait_stream(torch.cuda.current_stream(self.device))
+            stream = self.stream
+            current = torch.cuda.current_stream(self.device)
+            stream.wait_stream(current)
             with torch.cuda.stream(stream):
                 for _ in range(2):
                     policy_step(self.model, p.fields, p.uniforms, self.bf16)
-            torch.cuda.current_stream(self.device).wait_stream(stream)
-            p.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.device(self.device), torch.cuda.graph(p.graph, stream=stream):
-                p.out = policy_step(self.model, p.fields, p.uniforms, self.bf16)
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.device(self.device), torch.cuda.graph(graph, pool=self.pool, stream=stream):
+                    p.out = policy_step(self.model, p.fields, p.uniforms, self.bf16)
+            finally:
+                current.wait_stream(stream)
+            p.graph = graph
             self.capture_s += time.perf_counter() - begin
         p.graph.replay()
+        # The rollout consumes these outputs before the next packet reuses the pool.
         return p.out
