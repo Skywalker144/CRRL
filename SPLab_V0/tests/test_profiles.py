@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from splab import ROOT
-from splab.config import Config
+from splab.config import Config, SelfPlay, Train
 from splab.experiment import arm_launch, experiment_plan, run_experiment
 from splab.profiles import GROUPS, builtin_profiles, default_output, load_profile, read_sections
 from splab.provenance import read_json
@@ -19,6 +19,11 @@ def test_every_builtin_profile():
     for profile in profiles:
         cfg, output = load_profile(profile)
         assert Config.from_dict(cfg.serializable()) == cfg
+        if cfg.selfplay.magnet_mode.startswith("emagnet_"):
+            assert cfg.selfplay.magnet_ema_interval == "update"
+            assert cfg.selfplay.magnet_tau == SelfPlay().magnet_tau
+        assert cfg.train.policy_ema_interval == "update"
+        assert cfg.train.policy_ema == Train().policy_ema
         assert output is None
         assert default_output(profile) == ROOT / "data" / profile.relative_to(ROOT / "configs")
         assert launch_plan(profile, updates=1)[2] == 1
