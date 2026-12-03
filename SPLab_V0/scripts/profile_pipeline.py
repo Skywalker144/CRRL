@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Profile real CUDA mixed-league updates. Run with the SPLab pytorch environment."""
+"""Profile CUDA learner updates. Run with the SPLab pytorch environment."""
 
 import argparse
 from collections import Counter
@@ -24,7 +24,7 @@ from splab.core.league import MixedLeague
 from splab.core.trainer import Trainer
 from splab.profiles import load_profile
 from splab.provenance import append_metric, snapshot_source, write_json
-from splab.run import limit_cuda_allocator
+from splab.run import limit_cuda_allocator, run
 
 
 class PhaseClock:
@@ -32,6 +32,10 @@ class PhaseClock:
 
     def __init__(self, device):
         self.device = device
+        self.enabled = True
+        self.reset()
+
+    def reset(self):
         self.ns = Counter()
         self.phase = "league_other"
         self.last = None
@@ -45,6 +49,9 @@ class PhaseClock:
 
     @contextmanager
     def scope(self, phase):
+        if not self.enabled:
+            yield
+            return
         previous = self.phase
         self.switch(phase)
         try:
@@ -70,6 +77,10 @@ class ProfileSession:
         with self.clock.scope("env_step") if self.detailed else nullcontext():
             return self.session.observe(*args, **kwargs)
 
+    def reset_episode(self, *args, **kwargs):
+        with self.clock.scope("env_step") if self.detailed else nullcontext():
+            return self.session.reset_episode(*args, **kwargs)
+
     def step(self, *args, **kwargs):
         if self.trainer.adapter.fixed_episode_batch:
             self.steps[0] += int((~self.session.done).sum())
@@ -82,12 +93,10 @@ class ProfileSession:
 
     def close(self):
         self.session.close()
-        if self.detailed:
-            self.clock.switch("gae_prepare")
 
 
 @contextmanager
-def probes(trainer, clock, steps, detailed):
+def probes(trainer, clock, steps, detailed, *, wrap_train=True):
     adapter = trainer.adapter
     with ExitStack() as stack:
         def install(obj, name, factory):
@@ -106,13 +115,15 @@ def probes(trainer, clock, steps, detailed):
             def create(*args, **kwargs):
                 if not kwargs.get("training"):
                     return fn(*args, **kwargs)
-                session = fn(*args, **kwargs)
+                with clock.scope("env_step") if detailed else nullcontext():
+                    session = fn(*args, **kwargs)
                 return ProfileSession(session, trainer, clock, steps, detailed)
             return create
 
         install(adapter, "session", session_factory)
         if detailed:
-            install(trainer, "train", timed("learner_step"))
+            if wrap_train:
+                install(trainer, "train", timed("learner_step"))
             install(trainer, "collect", timed("collect_other"))
             install(trainer, "roster", timed("opponent_infer"))
             install(adapter, "rows", timed("gae_prepare"))
@@ -126,6 +137,16 @@ def probes(trainer, clock, steps, detailed):
                         return fn(model, *args, **kwargs)
                 return call
             install(adapter, "act", actor)
+            if adapter.recurrent:
+                install(trainer, "rehydrate", timed("recurrent_prefix"))
+                install(trainer, "_refresh_stream", timed("recurrent_prefix"))
+            def learner_forward(fn):
+                def call(model, *args, **kwargs):
+                    phase = "learner_forward" if model is trainer.net else "frozen_forward"
+                    with clock.scope(phase):
+                        return fn(model, *args, **kwargs)
+                return call
+            install(adapter, "forward", learner_forward)
             if trainer.privileged_value:
                 install(adapter, "critic_value", timed("actor_infer"))
 
@@ -155,42 +176,7 @@ def jvm_stats(game):
     return None
 
 
-def profile(args, config, folder):
-    trainer = Trainer(config, folder)
-    league = MixedLeague(trainer, folder, config.run.eval_pairs)
-    league.initialize(None)
-    device = trainer.device
-    rows = []
-    for i in range(args.warmup + args.updates):
-        warmup = i < args.warmup
-        steps = [0]
-        clock = PhaseClock(device)
-        gc_before = jvm_stats(config.game)
-        torch.cuda.reset_peak_memory_stats(device)
-        detailed = not warmup and not args.wall_only
-        with probes(trainer, clock, steps, detailed):
-            clock.switch("league_other")
-            started_ns = time_ns()
-            before = league.files()
-            metrics = league.step()
-            league.cleanup(before)
-            clock.switch("end")
-        elapsed = sum(clock.ns.values()) / 1e6
-        row = dict(update=i + 1, role=metrics["phase"], warmup=warmup, started_unix_ns=started_ns, env_steps=steps[0],
-                   total_update_ms=elapsed, env_steps_per_sec=steps[0] * 1000 / elapsed,
-                   updates_per_hour=3_600_000 / elapsed, peak_vram_mib=torch.cuda.max_memory_allocated(device) / 2**20,
-                   reserved_mib=torch.cuda.max_memory_reserved(device) / 2**20,
-                   phases_ms={k: ns / 1e6 for k, ns in clock.ns.items()} if detailed else {},
-                   loss=metrics["loss"], policy_entropy=metrics["policy_entropy"], decisions=metrics["decisions"])
-        if "emagnet_kl" in metrics:
-            row["emagnet_kl"] = metrics["emagnet_kl"]
-        if gc_before is not None:
-            count, ms, heap = jvm_stats(config.game)
-            row.update(jvm_gc_count=count - gc_before[0], jvm_gc_ms=ms - gc_before[1], jvm_heap_mib=heap)
-        print(json.dumps(row), flush=True)
-        append_metric(args.output / "metrics.jsonl", row)
-        if not warmup:
-            rows.append(row)
+def summarize(args, rows):
     elapsed = sum(row["total_update_ms"] for row in rows)
     phases = Counter()
     for row in rows:
@@ -203,6 +189,105 @@ def profile(args, config, folder):
     print(json.dumps(summary), flush=True)
 
 
+def profile_pfsp(args, config):
+    """Use the ordinary run journal, checkpoint publication and PFSP scheduler."""
+    clock = PhaseClock(torch.device(config.run.device))
+    steps = [0]
+    measurements = []
+    original_train = Trainer.train
+    with ExitStack() as stack:
+        def train(trainer, *positional, **keywords):
+            if not measurements:
+                stack.enter_context(probes(trainer, clock, steps, not args.wall_only, wrap_train=False))
+            clock.reset()
+            steps[0] = 0
+            clock.enabled = not args.wall_only and len(measurements) >= args.warmup
+            jvm_before = jvm_stats(config.game)
+            torch.cuda.reset_peak_memory_stats(clock.device)
+            clock.switch("learner_step")
+            row = original_train(trainer, *positional, **keywords)
+            clock.switch("end")
+            result = dict(env_steps=steps[0],
+                          peak_vram_mib=torch.cuda.max_memory_allocated(clock.device) / 2**20,
+                          reserved_mib=torch.cuda.max_memory_reserved(clock.device) / 2**20,
+                          phases_ms={k: ns / 1e6 for k, ns in clock.ns.items()} if clock.enabled else {})
+            if jvm_before is not None:
+                count, ms, heap = jvm_stats(config.game)
+                result.update(jvm_gc_count=count - jvm_before[0], jvm_gc_ms=ms - jvm_before[1], jvm_heap_mib=heap)
+            measurements.append(result)
+            return row
+
+        stack.enter_context(patch.object(Trainer, "train", train))
+        run(config, args.output / "run", args.updates + args.warmup, None)
+    previous = 0.0
+    rows = []
+    logs = (args.output / "run" / "metrics.jsonl").read_text().splitlines()
+    for i, (log, row) in enumerate(zip(logs, measurements, strict=True)):
+        metric = json.loads(log)
+        elapsed = (metric["elapsed"] - previous) * 1000
+        previous = metric["elapsed"]
+        row.update(update=i + 1, warmup=i < args.warmup, total_update_ms=elapsed,
+                   env_steps_per_sec=row["env_steps"] * 1000 / elapsed, updates_per_hour=3_600_000 / elapsed,
+                   sample_ms=1000 * metric["sample_seconds"], train_ms=1000 * metric["train_seconds"],
+                   loss=metric["loss"], policy_entropy=metric["policy_entropy"], sgd_steps=metric["sgd_steps"],
+                   magnet_alpha=metric["magnet_alpha"])
+        row["phases_ms"]["sample"] = row["sample_ms"]
+        row["phases_ms"]["train"] = row["train_ms"]
+        row["phases_ms"]["other"] = elapsed - row["sample_ms"] - row["train_ms"]
+        append_metric(args.output / "metrics.jsonl", row)
+        if not row["warmup"]:
+            rows.append(row)
+    summarize(args, rows)
+
+
+def profile(args, config, folder):
+    if config.selfplay.league_mode == "stratified_pfsp":
+        profile_pfsp(args, config)
+        return
+    trainer = Trainer(config, folder)
+    league = MixedLeague(trainer, folder, config.run.eval_pairs)
+    league.initialize(None)
+    device = trainer.device
+    rows = []
+    steps = [0]
+    clock = PhaseClock(device)
+    try:
+        with probes(trainer, clock, steps, not args.wall_only):
+            for i in range(args.warmup + args.updates):
+                warmup = i < args.warmup
+                steps[0] = 0
+                clock.reset()
+                gc_before = jvm_stats(config.game)
+                torch.cuda.reset_peak_memory_stats(device)
+                detailed = not warmup and not args.wall_only
+                clock.enabled = detailed
+                clock.switch("league_other")
+                started_ns = time_ns()
+                before = league.files()
+                metrics = league.step()
+                league.cleanup(before)
+                clock.switch("end")
+                elapsed = sum(clock.ns.values()) / 1e6
+                row = dict(update=i + 1, role=metrics["phase"], warmup=warmup, started_unix_ns=started_ns, env_steps=steps[0],
+                           total_update_ms=elapsed, env_steps_per_sec=steps[0] * 1000 / elapsed,
+                           updates_per_hour=3_600_000 / elapsed, peak_vram_mib=torch.cuda.max_memory_allocated(device) / 2**20,
+                           reserved_mib=torch.cuda.max_memory_reserved(device) / 2**20,
+                           phases_ms={k: ns / 1e6 for k, ns in clock.ns.items()} if detailed else {},
+                           loss=metrics["loss"], policy_entropy=metrics["policy_entropy"], decisions=metrics["decisions"])
+                if "emagnet_kl" in metrics:
+                    row["emagnet_kl"] = metrics["emagnet_kl"]
+                if gc_before is not None:
+                    count, ms, heap = jvm_stats(config.game)
+                    row.update(jvm_gc_count=count - gc_before[0], jvm_gc_ms=ms - gc_before[1], jvm_heap_mib=heap)
+                print(json.dumps(row), flush=True)
+                append_metric(args.output / "metrics.jsonl", row)
+                if not warmup:
+                    rows.append(row)
+    finally:
+        trainer.close()
+    summarize(args, rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -212,6 +297,8 @@ def main():
     parser.add_argument("--games", type=int)
     parser.add_argument("--threads", type=int)
     parser.add_argument("--minibatch", type=int)
+    parser.add_argument("--magnet-warmup", type=int)
+    parser.add_argument("--no-evaluation", action="store_true", help="skip reporting and plots during PFSP profiling")
     parser.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--wall-only", action="store_true", help="synchronize only update boundaries")
     parser.add_argument("--allocator-limit-mib", type=int, help="cap PyTorch CUDA allocator during the run")
@@ -222,9 +309,11 @@ def main():
         return replace(section, **{n: getattr(args, n) for n in names if getattr(args, n) is not None})
 
     config = replace(config, environment=overrides(config.environment, ("games", "threads")),
-                     train=overrides(config.train, ("minibatch", "cuda_graph"))).validate()
-    if config.selfplay.league_mode != "mixed_league" or torch.device(config.run.device).type != "cuda":
-        parser.error("a CUDA mixed_league profile is required")
+                     train=overrides(config.train, ("minibatch", "cuda_graph")),
+                     selfplay=overrides(config.selfplay, ("magnet_warmup",)),
+                     run=replace(config.run, eval_every=0, auto_plot=False) if args.no_evaluation else config.run).validate()
+    if config.selfplay.league_mode not in {"mixed_league", "stratified_pfsp"} or torch.device(config.run.device).type != "cuda":
+        parser.error("a CUDA mixed_league or stratified_pfsp profile is required")
     if args.updates < 1 or args.warmup < 0:
         parser.error("updates must be positive and warmup nonnegative")
     if args.allocator_limit_mib is not None:
