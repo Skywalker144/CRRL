@@ -162,18 +162,15 @@ def test_cr_auxiliary_reference_weights_and_spatial_bce():
     resource = torch.zeros((1, 3), requires_grad=True)
     classes = [0, 0, 0, 0, 1, 2, 3, 4]
     cycle = torch.nn.functional.one_hot(torch.tensor([classes]), 5).float().requires_grad_()
-    play = torch.zeros((1, 9), requires_grad=True)
-    lane = torch.zeros(1, requires_grad=True)
     towers = torch.zeros((1, 1, 2), requires_grad=True)
     spatial = torch.zeros((1, 1, 8), requires_grad=True)
-    prediction = SimpleNamespace(aux=(resource, cycle, play, lane, towers, spatial))
+    prediction = SimpleNamespace(aux=(resource, cycle, towers, spatial))
     targets = dict(aux_resource_diff=np.array([[0.1, 0, 0.1]], np.float32),
                    aux_resource_future_valid=np.array([True]),
                    aux_enemy_cycle=np.array([classes]),
-                   aux_enemy_next_play=np.array([1]), aux_enemy_next_lane=np.array([1]),
                    aux_future_lanes=np.full((1, 1, 2), 0.1, np.float32),
-                   aux_future_lanes_valid=np.ones((1, 1), bool), aux_spatial=np.array([[[1]]], np.uint8),
-                   aux_spatial_valid=np.ones(1, bool))
+                   aux_future_lanes_valid=np.ones((1, 1), bool), aux_future_spatial=np.array([[[1]]], np.uint8),
+                   aux_future_spatial_valid=np.ones(1, bool))
     metrics = {}
     loss = auxiliary(prediction, targets, [0], torch.tensor([True]), "cpu", metrics=metrics)
     expected = (0.070 * (0.1 / 3) + 0.019 * math.log1p(4 / math.e)
@@ -183,7 +180,7 @@ def test_cr_auxiliary_reference_weights_and_spatial_bce():
     assert set(metrics) == {"aux_cycle_acc", "aux_hand_acc", "aux_elixir_mae"}
     assert all(not metric.requires_grad for metric in metrics.values())
     loss.backward()
-    assert play.grad is None and lane.grad is None
+    assert all(tensor.grad.abs().sum() > 0 for tensor in prediction.aux)
     assert spatial.grad[0, 0, 0].item() == pytest.approx(-0.018 * 8 / 16)
     assert spatial.grad[0, 0, 1].item() == pytest.approx(0.018 / 16)
 
@@ -233,15 +230,9 @@ def test_lol_refresh_and_independent_critic_optimizer(tmp_path, monkeypatch):
 
         payload = trainer.state()
         trainer.restore(payload)
-        assert trainer.optimizer.state and trainer.critic_optimizer.state
-        combined = torch.optim.AdamW([*trainer.net.parameters(), *trainer.critic.parameters()])
-        legacy = dict(payload, optimizer=combined.state_dict())
-        del legacy["critic_optimizer"]
-        trainer.restore(legacy)
-        assert not trainer.optimizer.state and not trainer.critic_optimizer.state
+        for key, optimizer in (("optimizer", trainer.optimizer), ("critic_optimizer", trainer.critic_optimizer)):
+            torch.testing.assert_close(optimizer.state_dict(), payload[key], atol=0, rtol=0)
         assert trainer.update == payload["update"]
-        trainer.restore(dict(legacy, critic_optimizer=payload["critic_optimizer"]))
-        assert not trainer.optimizer.state and not trainer.critic_optimizer.state
 
         for _ in range(trainer.adapter.max_steps):
             hidden, critic, age = stream.hidden.clone(), stream.critic_state.clone(), stream.age.copy()

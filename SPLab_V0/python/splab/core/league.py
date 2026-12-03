@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import math
 from pathlib import Path
+from typing import TypedDict
 from uuid import uuid4
 
 import numpy as np
@@ -17,13 +18,26 @@ class Opponent:
     weight: float
 
 
+class PFSPRecord(TypedDict):
+    ema: float
+    games: int
+
+
+def record_score(rates: dict[str, PFSPRecord], key: str, score: float, alpha: float) -> None:
+    if not 0 <= score <= 1:
+        raise ValueError(f"Invalid PFSP score {score} for {key}")
+    observed = rates.setdefault(key, {"ema": 0.5, "games": 0})
+    observed["ema"] += alpha * (score - observed["ema"])
+    observed["games"] += 1
+
+
 def win_rate(rates, key):
-    points, games = rates.get(Path(key).name, (0.0, 0))
-    return (points + 1) / (games + 2)
+    observed = rates.get(Path(key).name)
+    return observed["ema"] if observed is not None else 0.5
 
 
 def pool_summary(history, rates):
-    scores = [win_rate(rates, key) for key in history if rates.get(Path(key).name, (0, 0))[1] > 0]
+    scores = [win_rate(rates, key) for key in history if Path(key).name in rates]
     return dict(pfsp_mean=sum(scores) / len(scores), pfsp_min=min(scores)) if scores else {}
 
 
@@ -59,7 +73,7 @@ class OpponentPool:
     def __init__(self, settings: SelfPlay, folder: Path):
         self.config, self.folder = settings, folder
         self.history: list[str] = []
-        self.rates: dict[str, list[float]] = {}
+        self.rates: dict[str, PFSPRecord] = {}
         self._roster_keys: tuple[str, ...] = ()
         self._roster_refresh_at: int = -1
 
@@ -67,7 +81,6 @@ class OpponentPool:
         key = f"{update:08d}-{uuid4().hex}.pt"
         save(self.folder / key, policy)
         self.history.append(key)
-        self.rates[key] = [0.0, 0]
 
     def active(self, rng: np.random.Generator, *, update: int | None = None) -> tuple[Opponent, ...]:
         mode = self.config.league_mode
@@ -96,18 +109,19 @@ class OpponentPool:
         return win_rate(self.rates, key)
 
     def record(self, key: str, score: float) -> None:
-        self.rates[key][0] += score
-        self.rates[key][1] += 1
+        record_score(self.rates, key, score, self.config.pfsp_ema_alpha)
 
     def summary(self) -> dict:
         return pool_summary(self.history, self.rates)
 
     def state_dict(self) -> dict:
-        return dict(history=list(self.history), rates={key: list(value) for key, value in self.rates.items()})
+        return dict(history=list(self.history), rates={key: dict(value) for key, value in self.rates.items()},
+                    roster=list(self._roster_keys), roster_refresh_at=self._roster_refresh_at)
 
     def restore(self, state: dict) -> None:
-        self.history, self.rates = list(state["history"]), dict(state["rates"])
-        self._roster_keys, self._roster_refresh_at = (), -1
+        self.history = list(state["history"])
+        self.rates = {key: dict(value) for key, value in state["rates"].items()}
+        self._roster_keys, self._roster_refresh_at = tuple(state["roster"]), state["roster_refresh_at"]
         if any(not (self.folder / file).is_file() for file in self.history):
             raise RuntimeError(f"Missing league history under {self.folder}")
 
@@ -370,19 +384,18 @@ class MixedLeague(League):
             self.resident = role
         opponents = self.opponents(role)
 
-        tracked = {o.file.name for o in opponents.pfsp} if role == "main" else None
+        # Persistent LoL games can finish after their opponent rotates out of the roster.
+        tracked = {Path(path).name for path in s["archive"] if role != "main" or path.startswith("main/")}
         points, games = 0.0, 0
 
         def record(key, score):
             nonlocal points, games
-            if tracked is not None and key not in tracked:
+            if key not in tracked:
                 return
-            if tracked is not None:
+            if role == "main":
                 points += score
                 games += 1
-            result = s["rates"][role].setdefault(key, [0., 0])
-            result[0] += score
-            result[1] += 1
+            record_score(s["rates"][role], key, score, self.config.pfsp_ema_alpha)
 
         metrics = self.trainer.train(opponents, record=None if role == "main-exploiter" else record)
         s["update"] += 1
@@ -420,10 +433,10 @@ class MixedLeague(League):
         def measurement(key):
             return f"{main[key]:.5g} at u{main['update']}" if key in main else "pending"
 
-        observed = [(Path(p).stem.split("-")[0], s["rates"]["main"][Path(p).name])
-                    for p in s["archive"] if p.startswith("main/") and Path(p).name in s["rates"]["main"]]
-        games = sum(n for _, (_, n) in observed)
-        pool = f"{sum(w for _, (w, _) in observed) / games:.1%} ({games} games)" if games else "no finished games"
+        rates = s["rates"]["main"]
+        observed = [Path(p).name for p in s["archive"] if p.startswith("main/") and Path(p).name in rates]
+        games = sum(rates[key]["games"] for key in observed)
+        pool = f"{pool_summary(observed, rates)['pfsp_mean']:.1%} EMA ({games} games)" if observed else "no finished games"
         latest = {a["role"]: a for a in s["admissions"]}
         admissions = ", ".join(f"{role} {a['score']:.1%} ({'in' if a['admitted'] else 'out'}, u{a['update']})"
                                for role, a in latest.items()) or "pending"
@@ -439,6 +452,7 @@ class MixedLeague(League):
         for a in s["admissions"]:
             lines.append(f"| {a['update']} | {a['role']} | {a['score']:.4f} | {'yes' if a['admitted'] else 'no'} |")
         if observed:
-            lines.extend(["", "| PFSP Main checkpoint | Main score | Finished games |", "| --- | ---: | ---: |"])
-            lines.extend(f"| {name} | {points / n:.1%} | {n} |" for name, (points, n) in observed if n)
+            lines.extend(["", "| PFSP Main checkpoint | Main score (EMA) | Finished games |", "| --- | ---: | ---: |"])
+            lines.extend(f"| {key.split('-')[0]} | {win_rate(rates, key):.1%} | {rates[key]['games']} |"
+                         for key in observed)
         write_text(self.folder / "PROGRESS.md", "\n".join(lines) + "\n")

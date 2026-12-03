@@ -13,7 +13,7 @@ from splab.core.league import Opponent, OpponentPool
 from splab.core.trainer import Trainer
 from splab.evaluation import match
 from splab.profiles import load_profile
-from splab.provenance import load, save
+from splab.provenance import load, read_json, save, write_json
 
 
 @pytest.mark.parametrize("mode,snapshot_every", [("stratified_pfsp", 50), ("uniform_fsp", 10)])
@@ -38,7 +38,7 @@ def test_opponent_pool_roster_refresh_and_restore(tmp_path, mode, snapshot_every
         assert tuple(opp.file for opp in cached) == tuple(opp.file for opp in first)
     assert rng.bit_generator.state == cached_rng
     if mode == "stratified_pfsp":
-        priorities = np.array([(1 / 3) ** cfg.pfsp_power, (1 / 2) ** cfg.pfsp_power]) + cfg.pfsp_epsilon
+        priorities = np.array([0.5 - 0.5 * cfg.pfsp_ema_alpha, 0.5]) ** cfg.pfsp_power + cfg.pfsp_epsilon
         assert [opp.weight for opp in cached] == pytest.approx(priorities / priorities.sum())
         assert cached[0].weight < first[0].weight
     else:
@@ -57,13 +57,36 @@ def test_opponent_pool_roster_refresh_and_restore(tmp_path, mode, snapshot_every
     removed = refreshed[0].file.name
     pool.history.remove(removed)
     assert all(opp.file.name != removed for opp in pool.active(rng, update=3 + refresh_every))
-    legacy = {"history": list(pool.history), "rates": {k: list(v) for k, v in pool.rates.items()}}
-    assert pool.state_dict() == legacy
-    pool.restore(legacy)
-    assert pool.state_dict() == legacy
+    journal = tmp_path / "pool.json"
+    write_json(journal, pool.state_dict())
+    restored = OpponentPool(cfg, tmp_path)
+    restored.restore(read_json(journal))
+    assert restored.state_dict() == pool.state_dict()
     fresh_rng.bit_generator.state = rng.bit_generator.state
-    assert pool.active(rng, update=4 + refresh_every) == pool.active(fresh_rng)
+    assert pool.active(rng, update=4 + refresh_every) == restored.active(fresh_rng, update=4 + refresh_every)
     assert rng.bit_generator.state == fresh_rng.bit_generator.state
+
+
+def test_pfsp_responds_to_regression_after_many_wins(tmp_path):
+    cfg = SelfPlay(league_mode="stratified_pfsp", active_opponents=2, pfsp_ema_alpha=0.04)
+    pool = OpponentPool(cfg, tmp_path)
+    for update in (0, 1):
+        pool.publish(update, {})
+    old, unplayed = pool.history
+    assert pool.win_rate(old) == pool.win_rate(unplayed) == 0.5
+    for _ in range(1000):
+        pool.record(old, 1.0)
+    assert pool.win_rate(old) == pytest.approx(1.0)
+    rng = np.random.default_rng(1)
+    before = pool.active(rng, update=1)[0].weight
+    pool.record(old, 0.0)
+    assert pool.win_rate(old) == pytest.approx(0.96)
+    assert pool.active(rng, update=2)[0].weight > before
+    for _ in range(24):
+        pool.record(old, 0.0)
+    assert pool.win_rate(old) == pytest.approx(0.36, abs=0.005)
+    assert pool.active(rng, update=3)[0].weight > 0.5
+    assert pool.state_dict()["rates"][old]["games"] == 1025
 
 
 def test_fixed_slot_models_reload_weights_and_buffers_in_place(tmp_path, monkeypatch):

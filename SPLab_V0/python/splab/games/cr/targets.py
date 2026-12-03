@@ -7,7 +7,13 @@ from torch.nn import functional as F
 from .battle import AUX_HORIZONS
 from .catalog import CLASSIC_DECKS, mirror_deck
 
-LEAGUE_AUX_WEIGHTS = (0.070, 0.019, 0.0, 0.0, 0.074, 0.018)
+# Balance the four reduced losses before applying the profile's auxiliary_weight.
+LEAGUE_AUX_WEIGHTS = {
+    "resource_diff": 0.070,
+    "enemy_cycle": 0.019,
+    "future_lanes": 0.074,
+    "future_spatial": 0.018,
+}
 
 
 def future_labels(lead, live, horizon=40):
@@ -24,8 +30,7 @@ class LeagueTargets:
     """Privileged labels read after policy sampling, outside observation and actor packets."""
 
     def __init__(self, arena):
-        self.resources, self.cycles, self.lanes, self.spatial, self.plays = [], [], [], [], []
-        self.last_plays = np.zeros(arena.b, dtype=np.int32)
+        self.resources, self.cycles, self.lanes, self.spatial = [], [], [], []
         vocab = arena.v.vocabulary
         deck = mirror_deck(arena.catalog.names)
         ids = np.asarray([arena.pool_index[n] - 1 for n in deck])
@@ -99,24 +104,6 @@ class LeagueTargets:
                              1 << (cell % 8))
         self.spatial.append(heat)
 
-    def record_plays(self, arena, live):
-        counts = arena.own["own.plays.count"].reshape(-1)
-        new = counts - self.last_plays
-        self.last_plays[:] = counts
-        opponent = np.flatnonzero((new > 0) & live)
-        labels = np.zeros((arena.b, 2), dtype=np.int8)
-        if len(opponent):
-            first = new[opponent] - 1
-            viewer = opponent ^ 1
-            cards = arena.own["own.plays.card"].reshape(arena.b, -1)[opponent, first]
-            x = arena.own["own.plays.x"].reshape(arena.b, -1)[opponent, first]
-            # The opponent's native frame is rotated by 180 degrees from the learning seat.
-            x = np.where(arena.flips[viewer], x, 18000 - x)
-            match = cards[:, None] == self.card_ids[viewer]
-            labels[viewer, 0] = np.where(match.any(1), 1 + match.argmax(1), 0)
-            labels[viewer, 1] = x >= 9000
-        self.plays.append(labels)
-
     def targets(self, live):
         resources = np.stack(self.resources)
         later, resource_valid = future_labels(resources[..., 1], live, 40)
@@ -126,22 +113,14 @@ class LeagueTargets:
         towers, lane_valid = zip(*(future_labels(lanes, live, h) for h in AUX_HORIZONS))
         lane_delta = [(t - lanes) * v[..., None] for t, v in zip(towers, lane_valid)]
         spatial, spatial_valid = future_labels(np.stack(self.spatial), live, 20)
-        plays = np.stack(self.plays)
-        first_play = np.zeros_like(plays)
-        for offset in reversed(range(min(12, len(live)))):
-            tail = plays[offset:]
-            valid = live[offset:] & (tail[..., 0] > 0)
-            first_play[:len(tail)][valid] = tail[valid]
         return dict(
             aux_resource_diff=resource_diff,
             aux_resource_future_valid=resource_valid,
             aux_enemy_cycle=np.stack(self.cycles),
-            aux_enemy_next_play=first_play[..., 0],
-            aux_enemy_next_lane=first_play[..., 1],
             aux_future_lanes=np.stack(lane_delta, axis=2),
             aux_future_lanes_valid=np.stack(lane_valid, axis=2),
-            aux_spatial=spatial,
-            aux_spatial_valid=spatial_valid,
+            aux_future_spatial=spatial,
+            aux_future_spatial_valid=spatial_valid,
         )
 
 
@@ -153,7 +132,7 @@ def auxiliary(prediction, targets, index, mask, device, *, metrics=None):
     def mean(error, valid):
         return (error * valid).sum() / valid.sum().clamp_min(1)
 
-    resource, cycle, _, _, towers, spatial = prediction.aux
+    resource, cycle, towers, spatial = prediction.aux
     diff = get("resource_diff")
     resource_values = resource[mask]
     resource_error = F.smooth_l1_loss(resource_values, diff, beta=0.1, reduction="none")
@@ -178,11 +157,12 @@ def auxiliary(prediction, targets, index, mask, device, *, metrics=None):
     tower_error = F.smooth_l1_loss(towers[mask], get("future_lanes"), beta=0.1,
                                   reduction="none").mean(-1)
     bits = torch.arange(8, device=device)
-    heat = ((get("spatial")[..., None] >> bits) & 1).flatten(-2).float()
+    heat = ((get("future_spatial")[..., None] >> bits) & 1).flatten(-2).float()
     spatial_error = F.binary_cross_entropy_with_logits(
         spatial[mask], heat, pos_weight=torch.tensor(8.0, device=device), reduction="none"
     ).mean((1, 2))
-    resource_w, cycle_w, _, _, tower_w, spatial_w = LEAGUE_AUX_WEIGHTS
-    return (resource_w * resource_loss + cycle_w * mean(cycle_error, cycle_class >= 0)
-            + tower_w * mean(tower_error, get("future_lanes_valid"))
-            + spatial_w * mean(spatial_error, get("spatial_valid")))
+    weights = LEAGUE_AUX_WEIGHTS
+    return (weights["resource_diff"] * resource_loss
+            + weights["enemy_cycle"] * mean(cycle_error, cycle_class >= 0)
+            + weights["future_lanes"] * mean(tower_error, get("future_lanes_valid"))
+            + weights["future_spatial"] * mean(spatial_error, get("future_spatial_valid")))

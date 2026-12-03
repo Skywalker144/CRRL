@@ -4,7 +4,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from ...config import Config
+from ...config import CR_SLOT_KL_INITIAL, Config
 from ...core.action_space import (ActionTree, Head, categorical_entropy, categorical_kl, chosen,
                                   logsumexp, row, weighted)
 from ...core.schedules import scale
@@ -106,8 +106,11 @@ class Adapter:
                             enabled=self.device.type == "cuda" and self.config.train.bf16):
             return None, model(pred.command_features, private)
 
-    def session(self, games, seed, *, training=False):
-        return ArenaSession(self, games, seed, training)
+    def session(self, games, seed, *, training=False, shaping=None):
+        return ArenaSession(self, games, seed, training, shaping=shaping)
+
+    def training_session(self, games, seed, *, shaping):
+        return self.session(games, seed, training=True, shaping=shaping)
 
     @staticmethod
     def initial(model, rows, device):
@@ -231,8 +234,8 @@ class Adapter:
         visible_flags = legacy_flags | flags.get("underground", 0)
         kind_i, side_i, x_i, y_i, flags_i = (ENTITY.index(k) for k in ("kind", "side", "x", "y", "flags"))
         for t in range(steps):
-            act_row = active[t]
-            if not act_row.any():
+            act_row = np.flatnonzero(active[t])
+            if not len(act_row):
                 continue
             pub = rollout.frames[t].public
             cmd = actions[t, act_row, 0]
@@ -250,7 +253,8 @@ class Adapter:
                 continue
             play_cmd = cmd[played] - 1
             play_pos = pos[played]
-            hand = pub["cards"][act_row][played, :4]
+            played_rows = act_row[played]
+            hand = pub["cards"][played_rows, :4]
             card_ids = hand[np.arange(len(play_cmd)), play_cmd]
             elixir_played += float(avail[played].sum())
             np.add.at(play_counts, card_ids, 1)
@@ -265,7 +269,7 @@ class Adapter:
                 cells = play_pos[spells]
                 sx = (cells % 18) * tile + tile / 2
                 sy = (cells // 18) * tile + tile / 2
-                ent = pub["ent"][act_row][played][spells]
+                ent = pub["ent"][played_rows[spells]]
                 kind = ent[:, :, kind_i]
                 flag = ent[:, :, flags_i]
                 enemy = ent[:, :, side_i] == 1
@@ -330,19 +334,19 @@ class Adapter:
         self.last_aux_metrics = {}
         return auxiliary(pred, targets, index, mask, self.device, metrics=self.last_aux_metrics)
 
-    def prepare_update(self, model, ema, update: int) -> None:
+    def prepare_update(self, model, update: int) -> None:
         cfg = self.config.selfplay
         if cfg.prior_mode == "game_default" and cfg.prior_decay_updates > 0:
             floor = 0.020 * scale("cosine", update, cfg.prior_decay_updates)
             model.slot_floor.fill_(floor)
-            ema.slot_floor.fill_(floor)
 
     def prior_alphas(self, update):
         horizon = self.config.selfplay.prior_decay_updates
         if not horizon:
             return 0.02, 0.005, 0.005
         decay = scale("cosine", update, horizon)
-        return (0.015 * decay, 0.025 * decay,
+        tail = self.config.selfplay.slot_kl_tail
+        return (0.015 * decay, tail + (CR_SLOT_KL_INITIAL - tail) * decay,
                 0.010 * scale("cosine", update, max(1, round(horizon * 0.625))))
 
     def schedule_metrics(self, model, update):

@@ -32,15 +32,15 @@ def test_calibrated_profiles():
               prior_mode="game_default", league_mode="stratified_pfsp", ripo_epsilon_max=1.5,
               magnet_alpha=0.02, magnet_warmup=150, prior_decay_updates=800,
               historical_ratio=0.35, active_opponents=4, pfsp_epsilon=0.05),
-         dict(lr=0.00006, lr_schedule="cosine", lr_decay_updates=450, lr_floor=0.28,
-              kl_target=0.0, kl_target_low=0.009, kl_target_high=0.0, kl_lr_up=1.03,
-              kl_lr_down=0.95, lr_scale_min=0.4, lr_scale_max=1.25, kl_limit=0.025,
-              anchor_beta=0.03, auxiliary_weight=1.0, event_lambdas=(0.997, 0.93),
+         dict(lr_schedule="constant", kl_target=0.0, event_lambdas=(0.997, 0.93),
               shape_weight=0.20, shape_gamma=0.998, shape_hold_updates=100,
               shape_decay_updates=300, epochs=2, minibatch=512, ema_warmup=True)),
     )
     for cfg, env, selfplay, train in recipes:
         assert Config.from_dict(cfg.serializable()) == cfg
+        assert cfg.selfplay.magnet_ema_interval == cfg.train.policy_ema_interval == "update"
+        assert cfg.selfplay.magnet_tau == SelfPlay().magnet_tau
+        assert cfg.train.policy_ema == Train().policy_ema
         for section, settings in (("environment", env), ("selfplay", selfplay), ("train", train)):
             part = getattr(cfg, section)
             assert {key: getattr(part, key) for key in settings} == settings
@@ -49,6 +49,25 @@ def test_calibrated_profiles():
     assert "timeout_value" not in original.serializable()["environment"]
     assert "kl_lr_up" not in lol.serializable()["train"]
     assert "magnet_warmup_uniform" not in cr.serializable()["selfplay"]
+    assert 0 < cr.train.kl_target_low < cr.train.kl_target_high < cr.train.kl_limit
+    assert cr.train.anchor_beta > 0
+
+
+@pytest.mark.parametrize("section,changes,error", [
+    ("train", {"policy_ema_interval": "epoch"}, "policy_ema_interval"),
+    ("train", {"policy_ema": 1.1}, "training fractions"),
+    ("train", {"kl_target_low": 0.02, "kl_target_high": 0.01}, "Invalid KL targets"),
+    ("train", {"kl_target": 0.01, "kl_target_low": 0.005, "kl_target_high": 0.02}, "cannot be combined"),
+    ("selfplay", {"magnet_ema_interval": "epoch"}, "magnet_ema_interval"),
+    ("selfplay", {"pfsp_ema_alpha": 0}, "pfsp_ema_alpha"),
+    ("selfplay", {"pfsp_ema_alpha": 1.1}, "pfsp_ema_alpha"),
+    ("selfplay", {"slot_kl_tail": 0.03}, "slot_kl_tail"),
+    ("selfplay", {"prior_decay_updates": 0}, "scheduled CR game prior"),
+])
+def test_recipe_configuration_validation(section, changes, error):
+    cfg, _ = load_profile("configs/cr_xbow_emagnet")
+    with pytest.raises(ValueError, match=error):
+        replace(cfg, **{section: replace(getattr(cfg, section), **changes)}).validate()
 
 
 @pytest.mark.native_lol
@@ -111,11 +130,11 @@ def test_kl_lr_deadband_and_direction_guards():
     assert lr.factor == pytest.approx(1.03 * 0.95)
     lr.observe(0.001, early_stopped=True)
     assert lr.factor == pytest.approx(0.95)
-    legacy = KLAdaptiveLR(0.01)
-    legacy.observe(0.02)
-    assert legacy.factor == pytest.approx(1 / 1.5)
-    legacy.observe(0.0)
-    assert legacy.factor == pytest.approx(1.0)
+    single_target = KLAdaptiveLR(0.01)
+    single_target.observe(0.02)
+    assert single_target.factor == pytest.approx(1 / 1.5)
+    single_target.observe(0.0)
+    assert single_target.factor == pytest.approx(1.0)
 
 
 class _ToyAdapter:
@@ -184,28 +203,49 @@ def test_anchor_beta_contributes_reverse_kl_gradient(tmp_path):
 
 
 def test_projected_kl_stops_both_loops_and_decays_lr(tmp_path):
-    trainer = _toy_trainer(tmp_path, kl_limit=1e-5, kl_target_low=0.009)
+    trainer = _toy_trainer(tmp_path, kl_limit=1e-5, kl_target_low=0.006, kl_target_high=0.015)
     result = trainer.train()
     assert result["kl_early_stopped"] == 1.0
     assert result["sgd_steps"] == trainer.grad_steps == 1
     assert result["lr_factor"] == pytest.approx(0.95)
 
 
-def test_ema_warmup_and_optimizer_step_checkpoint(tmp_path):
-    fixed = _toy_trainer(tmp_path, kl_limit=1e-5)
-    warm = _toy_trainer(tmp_path, kl_limit=1e-5, ema_warmup=True)
-    initial = warm.net[0].item()
-    for trainer in (fixed, warm):
-        assert trainer.train()["sgd_steps"] == 1
-    delta = warm.net[0].item() - initial
-    assert warm.ema[0].item() == pytest.approx(initial + (1 - 2 / 11) * delta)
-    assert fixed.ema[0].item() == pytest.approx(initial + 0.01 * delta)
-    state = warm.state()
-    warm.restore(state)
-    assert warm.grad_steps == 1
-    del state["grad_steps"]
-    warm.restore(state)
-    assert warm.grad_steps == 0
+@pytest.mark.parametrize("kl_limit,steps", [(0, 8), (1e-5, 1)])
+def test_update_averages_use_final_weights_once(tmp_path, kl_limit, steps):
+    selfplay = replace(SelfPlay(), magnet_mode="emagnet_rev", magnet_tau=0.25)
+    trainer = _toy_trainer(tmp_path, selfplay=selfplay, kl_limit=kl_limit, policy_ema=0.75, ema_warmup=False)
+    initial = trainer.net[0].item()
+    assert trainer.train()["sgd_steps"] == steps
+    expected = 0.75 * initial + 0.25 * trainer.net[0].item()
+    assert trainer.ema[0].item() == pytest.approx(expected)
+    assert trainer.magnet.anchor[0].item() == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("interval", ["update", "step"])
+def test_policy_ema_warmup_and_resume(tmp_path, interval):
+    train_options = dict(policy_ema=0.6, policy_ema_interval=interval)
+    trainer = _toy_trainer(tmp_path, **train_options)
+    samples = []
+    if interval == "step":
+        trainer.optimizer.register_step_post_hook(lambda *_: samples.append(trainer.net[0].item()))
+    for _ in range(2):
+        trainer.train()
+        if interval == "update":
+            samples.append(trainer.net[0].item())
+    expected = sum(samples[:2]) / 2
+    for value in samples[2:]:
+        expected = 0.6 * expected + 0.4 * value
+    assert trainer.ema[0].item() == pytest.approx(expected)
+    resumed = _toy_trainer(tmp_path, **train_options)
+    resumed.restore(trainer.state())
+    assert resumed.update == trainer.update == 2
+    assert resumed.grad_steps == trainer.grad_steps == 16
+    torch.testing.assert_close(resumed.ema[0], trainer.ema[0], rtol=0, atol=0)
+    trainer.train()
+    resumed.train()
+    torch.testing.assert_close(resumed.ema[0], trainer.ema[0], rtol=0, atol=0)
+    if interval == "update":
+        assert trainer.ema[0].item() == pytest.approx(0.6 * expected + 0.4 * trainer.net[0].item())
 
 
 def test_uniform_magnet_warmup_and_shaping_schedule(tmp_path):
@@ -240,9 +280,13 @@ def test_cr_prior_and_slot_floor_anneal():
     timing = 0.6 * math.log(0.6 / 0.93) + 0.4 * math.log(0.4 / 0.07)
     slots = 0.5 * math.log(0.5 / 0.75) + 0.5 * math.log(0.5 / 0.25)
     position = 0.3 * (0.75 * math.log(1.5) + 0.25 * math.log(0.5)) / math.log(2)
-    for update, floor, position_scale in ((0, 0.02, 1.0), (250, None, 0.5), (400, 0.01, None), (800, 0, 0)):
-        adapter.prepare_update(net, ema, update)
-        main_scale = (1 + math.cos(math.pi * update / 800)) / 2
+    tail = adapter.config.selfplay.slot_kl_tail
+    assert 0 < tail < 0.025
+    for update, floor, position_scale in ((0, 0.02, 1.0), (250, None, 0.5), (400, 0.01, None),
+                                          (800, 0, 0), (1200, 0, 0)):
+        adapter.prepare_update(net, update)
+        adapter.prepare_update(ema, update)
+        main_scale = (1 + math.cos(math.pi * min(update, 800) / 800)) / 2
         if position_scale is None:
             position_scale = (1 + math.cos(math.pi * update / 500)) / 2
         assert net.slot_floor.data_ptr() == address
@@ -250,11 +294,15 @@ def test_cr_prior_and_slot_floor_anneal():
         torch.testing.assert_close(net.slot_floor, ema.slot_floor)
         prior = adapter.prior(net, tree, tree, update=update)
         assert prior.item() == pytest.approx(main_scale * (0.015 * timing + 0.025 * slots)
+                                             + (1 - main_scale) * tail * slots
                                              + position_scale * 0.010 * position)
         if update == 0:
             prior.backward()
             assert torch.isfinite(cmd.grad).all() and torch.isfinite(pos.grad).all()
-    legacy_weights = net.state_dict()
-    del legacy_weights["slot_floor"]
-    net.load_state_dict(legacy_weights)
-    assert net.slot_floor.item() == pytest.approx(0.01)
+    cmd.grad = pos.grad = None
+    tree = adapter.distribution(cmd, pos, mask)
+    adapter.prior(net, tree, tree, update=800).backward()
+    # The conditioning removes the WAIT gradient and raises the rarer legal card's logit.
+    torch.testing.assert_close(cmd.grad[0], tail * torch.tensor([0., 0.25, -0.25], dtype=cmd.dtype))
+    torch.testing.assert_close(cmd.grad[1], torch.zeros_like(cmd.grad[1]))
+    torch.testing.assert_close(pos.grad, torch.zeros_like(pos.grad))

@@ -170,8 +170,8 @@ def test_full_archive_and_role_specific_pfsp(tmp_path):
     trainer = SimpleNamespace(config=cfg, rng=np.random.default_rng(9))
     league = MixedLeague(trainer, tmp_path, 1)
     league.state = dict(archive=["main/a", "main/b", "main/c", "main-exploiter/d"],
-                        rates={"main": {}, "league-exploiter": {"a": [0, 20], "b": [0, 20],
-                                                               "c": [20, 20], "d": [20, 20]}},
+                        rates={"main": {}, "league-exploiter": {key: {"ema": float(key in "cd"), "games": 20}
+                                                               for key in "abcd"}},
                         players={"main-exploiter": "active/e", "league-exploiter": "active/f"},
                         target="main/b")
     covered, challengers = set(), set()

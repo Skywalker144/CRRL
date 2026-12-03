@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from splab import elo_tracker, evaluation
+from splab.config import SelfPlay
 from splab.core.league import OpponentPool
 from splab.games.base import MatchResult, Observation
 from splab.plotting import plot_run
@@ -101,14 +102,13 @@ def test_periodic_evaluation_reuses_matching_benchmark_path(tmp_path, monkeypatc
 
 
 def test_pool_summary_uses_smoothed_played_members(tmp_path):
-    pool = OpponentPool(None, tmp_path)
+    pool = OpponentPool(SelfPlay(pfsp_ema_alpha=0.25), tmp_path)
     pool.history = ["a.pt", "b.pt", "unplayed.pt"]
-    pool.rates = {name: [0.0, 0] for name in pool.history}
     assert pool.summary() == {}
     pool.record("a.pt", 1.0)
     pool.record("a.pt", 0.5)
     pool.record("b.pt", 0)
-    assert pool.summary() == pytest.approx(dict(pfsp_mean=(0.625 + 1 / 3) / 2, pfsp_min=1 / 3))
+    assert pool.summary() == pytest.approx(dict(pfsp_mean=(0.59375 + 0.375) / 2, pfsp_min=0.375))
 
 
 @pytest.mark.parametrize(("game", "mode", "rich"), [
@@ -194,7 +194,7 @@ def test_cr_monitoring_legal_entropy_schedule_and_spell_targets():
     adapter._entity_kinds = dict(character=1, tower=2, building=5)
     adapter._entity_flags = dict(alive=1, hidden=32, underground=64)
     adapter._tile_units = 1000
-    adapter.config = SimpleNamespace(selfplay=SimpleNamespace(prior_mode="game_default", prior_decay_updates=10))
+    adapter.config = SimpleNamespace(selfplay=SelfPlay(prior_mode="game_default", prior_decay_updates=10))
     mask = torch.tensor([[[1, 1, 0], [1, 0, 0], [1, 1, 1], [0, 0, 0]]], dtype=torch.bool)
     cards = np.array([[1, 2, 3, 4], [1, 2, 3, 4]])
     tree = adapter.distribution(torch.zeros(1, 5), torch.zeros(1, 4, 3), mask)
@@ -203,7 +203,8 @@ def test_cr_monitoring_legal_entropy_schedule_and_spell_targets():
         assert measured[name].item() == pytest.approx(1.0)
     assert torch.isnan(measured["card_ent_Log"])
     model, ema = (SimpleNamespace(slot_floor=torch.zeros(())) for _ in range(2))
-    adapter.prepare_update(model, ema, 5)
+    adapter.prepare_update(model, 5)
+    adapter.prepare_update(ema, 5)
     assert adapter.schedule_metrics(model, 5) == pytest.approx(
         dict(prior_cmd_alpha=0.0075, prior_slot_alpha=0.0125, prior_pos_alpha=0.000669873, slot_floor=0.01))
 
@@ -234,12 +235,11 @@ def test_cr_auxiliary_monitoring():
     cycle = torch.nn.functional.one_hot(torch.from_numpy(cycle_classes).clamp_min(0), 5).float() * 10
     cycle[0, -1, 0] = -10
     resource = torch.zeros((1, 3), requires_grad=True)
-    pred = SimpleNamespace(aux=(resource, cycle, torch.zeros(1, 2), torch.zeros(1),
-                                torch.zeros(1, 1, 2), torch.zeros(1, 1, 8)))
+    pred = SimpleNamespace(aux=(resource, cycle, torch.zeros(1, 1, 2), torch.zeros(1, 1, 8)))
     targets = dict(aux_resource_diff=np.array([[0.2, 0, 0]], np.float32), aux_resource_future_valid=np.array([True]),
-                   aux_enemy_cycle=cycle_classes, aux_enemy_next_play=np.array([0]), aux_enemy_next_lane=np.array([0]),
+                   aux_enemy_cycle=cycle_classes,
                    aux_future_lanes=np.zeros((1, 1, 2), np.float32), aux_future_lanes_valid=np.ones((1, 1), bool),
-                   aux_spatial=np.zeros((1, 1, 1), np.int8), aux_spatial_valid=np.ones(1, bool))
+                   aux_future_spatial=np.zeros((1, 1, 1), np.int8), aux_future_spatial_valid=np.ones(1, bool))
     loss = adapter.auxiliary(pred, {}, targets, [0], torch.tensor([True]))
     assert loss.requires_grad and torch.isfinite(loss)
     assert {k: v.item() for k, v in adapter.last_aux_metrics.items()} == pytest.approx(

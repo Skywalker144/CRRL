@@ -47,8 +47,8 @@ class SelfPlay:
     magnet_alpha: float = 0.0
     magnet_head_scales: tuple[float, ...] = ()
     magnet_warmup: int = 0
-    magnet_tau: float = 0.01
-    magnet_ema_interval: str = "step"
+    magnet_tau: float = 0.005
+    magnet_ema_interval: str = "update"
     magnet_lag: int = 20
     mix_fractions: tuple[float, ...] = (0.50, 0.75, 0.90)
     magnet_schedule: str = "constant"
@@ -68,6 +68,7 @@ class SelfPlay:
     strata: str = "log"
     pfsp_power: float = 2.0
     pfsp_epsilon: float = 0.01
+    pfsp_ema_alpha: float = 0.04
     generation_updates: int = 100
     admission_threshold: float = 0.55
     pipeline_levels: int = 2
@@ -92,6 +93,7 @@ class SelfPlay:
     exploiter_ratio: float = field(default=0.25, kw_only=True)
     cf_regret_weight: float = field(default=0.0, kw_only=True)
     prior_decay_updates: int = field(default=0, kw_only=True)
+    slot_kl_tail: float = 0.0
     magnet_warmup_uniform: bool = field(default=False, kw_only=True)
 
 
@@ -122,7 +124,8 @@ class Train:
     minibatch: int = 256
     bf16: bool = True
     cuda_graph: bool = False
-    policy_ema: float = 0.99
+    policy_ema: float = 0.98
+    policy_ema_interval: str = "update"
     behavior_temperature: float = 1.0
     vtrace_rho_bar: float = 1.0
     vtrace_c_bar: float = 1.0
@@ -137,7 +140,7 @@ class Train:
     kl_limit: float = field(default=0.0, kw_only=True)
     shape_hold_updates: int = field(default=0, kw_only=True)
     shape_decay_updates: int = field(default=0, kw_only=True)
-    ema_warmup: bool = field(default=False, kw_only=True)
+    ema_warmup: bool = True
     event_lambdas: tuple[float, ...] = field(default=(), kw_only=True)
 
 
@@ -163,6 +166,8 @@ OPTIONAL_FIELDS = {
 }
 FILES = dict(zip(PARTS, ("env.cfg", "net.cfg", "selfplay.cfg", "train.cfg", "run.cfg")))
 SCHEDULES = {"constant", "cosine", "power_law", "piecewise_hold_cosine"}
+EMA_INTERVALS = {"step", "update"}
+CR_SLOT_KL_INITIAL = 0.025
 SURROGATES = {"ppo", "ripo", "ripo_factored", "neurd"}
 MAGNETS = {"none", "uniform", "emagnet_rev", "emagnet_fwd", "window_rev",
            "window_fwd", "mix_rev", "rnad"}
@@ -308,6 +313,10 @@ class Config:
         require(s.search_mode in {"none", "sm_mcts"}, "Unknown search_mode")
         require(s.cf_regret_weight >= 0, "cf_regret_weight must be nonnegative")
         require(s.prior_decay_updates >= 0, "prior_decay_updates must be nonnegative")
+        require(0 <= s.slot_kl_tail <= CR_SLOT_KL_INITIAL,
+                f"slot_kl_tail must be in [0, {CR_SLOT_KL_INITIAL}]")
+        require(not s.slot_kl_tail or e.game == "cr" and s.prior_mode == "game_default" and s.prior_decay_updates > 0,
+                "slot_kl_tail requires the scheduled CR game prior")
         if s.cf_regret_weight:
             require(e.game == "cr" or n.privileged_critic, "LoL counterfactual Q requires privileged_critic")
         if s.cf_regret_weight or s.league_mode == "mixed_league":
@@ -333,8 +342,10 @@ class Config:
                 "Unknown surrogate, magnet_mode or league_mode")
         require(s.prior_mode in {"none", "game_default"} and
                 s.exploration in {"none", "entropy_floor", "entropy_barrier"}, "Invalid exploration or prior")
-        require(s.rnad_mode in {"kl", "reward_transform"} and s.magnet_ema_interval in {"step", "update"},
-                "Invalid R-NaD or EMA interval")
+        require(s.rnad_mode in {"kl", "reward_transform"}, "Invalid R-NaD mode")
+        for key, interval in (("magnet_ema_interval", s.magnet_ema_interval),
+                              ("policy_ema_interval", t.policy_ema_interval)):
+            require(interval in EMA_INTERVALS, f"{key} must be step or update")
         require(s.magnet_schedule in SCHEDULES and t.lr_schedule in SCHEDULES, "Unknown schedule")
         require(s.strata in {"log", "uniform"}, "Unknown PFSP strata")
         require(s.oracle_init in {"prd_sample", "best", "latest", "scratch"}, "Unknown oracle_init")
@@ -363,6 +374,7 @@ class Config:
                 "Invalid oracle stopping settings")
         require(s.pfsp_power > 0 and s.pfsp_epsilon > 0 and 0.5 <= s.admission_threshold <= 1
                 and 0 <= s.historical_ratio <= 1, "Invalid opponent sampling or admission settings")
+        require(0 < s.pfsp_ema_alpha <= 1, "pfsp_ema_alpha must be in (0, 1]")
         require(min(t.lr, t.grad_clip, t.minibatch, t.epochs, t.bptt, t.rollout_steps, t.lr_decay_updates) > 0
                 and min(t.value_weight, t.auxiliary_weight, t.shape_weight, t.weight_decay, t.kl_target,
                         t.lr_hold_updates) >= 0, "Invalid training sizes, rates or weights")
@@ -372,6 +384,8 @@ class Config:
                 "event_lambdas must be empty or contain idle and active fractions in [0, 1]")
         require(min(t.kl_target_low, t.kl_target_high) >= 0
                 and (t.kl_target_high == 0 or t.kl_target_low <= t.kl_target_high), "Invalid KL targets")
+        require(not (t.kl_target and (t.kl_target_low or t.kl_target_high)),
+                "kl_target cannot be combined with kl_target_low or kl_target_high")
         require(t.kl_lr_up >= 1 and 0 < t.kl_lr_down <= 1, "Invalid KL learning rate multipliers")
         require(0 < t.lr_scale_min <= 1 <= t.lr_scale_max, "Invalid learning rate scale bounds")
         require(min(t.anchor_beta, t.kl_limit, t.shape_hold_updates, t.shape_decay_updates) >= 0,

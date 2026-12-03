@@ -49,31 +49,37 @@ def critic_observation(arena):
 
 
 class ArenaSession:
-    def __init__(self, adapter, games, seed, training):
+    def __init__(self, adapter, games, seed, training, *, shaping=None):
         self.adapter = adapter
         self.arena = Arena(games, adapter.config.environment.threads, fast_headers=True,
                            catalog=adapter.catalog)
-        self.seeds = np.random.default_rng(seed).integers(0, 2 ** 31, size=games)
         self.training = training
         self.done = np.zeros(games, dtype=bool)
-        self.target_collector = None
+        if training:
+            self.arena.flip_seed = adapter.config.run.seed
         try:
-            self.arena.plan = deal_plan(adapter.catalog, adapter.config.environment.deck, self.seeds, seed)
-            if training:
-                self.arena.flip_seed = adapter.config.run.seed
-            self.arena.reset(self.seeds)
-            if training and adapter.config.train.auxiliary_weight:
-                self.target_collector = LeagueTargets(self.arena)
-            self.shaping = training and adapter.config.train.shape_weight > 0
-            if self.shaping:
-                self.previous = potential(self.arena)
+            self.reset_episode(seed, shaping=adapter.config.train.shape_weight > 0 if shaping is None else shaping)
         except BaseException:
             self.close()
             raise
 
-    def observe(self, *, training=False):
-        if training and self.target_collector:
+    def reset_episode(self, seed, *, shaping):
+        arena, config = self.arena, self.adapter.config
+        self.seeds = np.random.default_rng(seed).integers(0, 2 ** 31, size=arena.games)
+        arena.plan = deal_plan(self.adapter.catalog, config.environment.deck, self.seeds, seed)
+        arena.reset(self.seeds)
+        self.done.fill(False)
+        self.target_collector = LeagueTargets(arena) if self.training and config.train.auxiliary_weight else None
+        self.shaping = self.training and shaping
+        self.previous = potential(arena) if self.shaping else None
+
+    def record_targets(self):
+        if self.target_collector is not None:
             self.target_collector.record(self.arena)
+
+    def observe(self, *, training=False, defer_targets=False):
+        if training and not defer_targets:
+            self.record_targets()
         private = (critic_observation(self.arena)
                    if training and self.training and self.adapter.config.selfplay.cf_regret_weight else {})
         return Observation(self.arena.observe(), private)
@@ -87,8 +93,6 @@ class ArenaSession:
         arena.advance(np.where(live, native, 0))
         if np.any(arena.failed):
             raise RuntimeError(f"CR simulator rejected trajectory: {arena.incidents}")
-        if self.target_collector:
-            self.target_collector.record_plays(arena, live)
         done = arena.v.dones.astype(bool) & ~self.done
         self.done |= done
         scores = arena.v.rewards

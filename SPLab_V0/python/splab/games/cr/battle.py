@@ -70,9 +70,6 @@ class SpatialBlock(nn.Sequential):
 
 
 class BattleNet(nn.Module):
-    def _initial_slot_floor(self):
-        return 0.01 if self.game_prior else 0.0
-
     def __init__(self, vocab, scalars, width, layers, heads, static_dim, *,
                  game_prior=False, auxiliary=True, wait_reference=0.93):
         super().__init__()
@@ -82,7 +79,7 @@ class BattleNet(nn.Module):
         self.game_prior = game_prior
         self.auxiliary = auxiliary
         self.wait_reference = wait_reference if game_prior else None
-        self.register_buffer("slot_floor", torch.tensor(self._initial_slot_floor(), dtype=torch.float32))
+        self.register_buffer("slot_floor", torch.tensor(0.01 if game_prior else 0.0, dtype=torch.float32))
         emb = 24 + static_dim
         self.register_buffer("card_static", torch.zeros(vocab + 1, static_dim))
         self.register_buffer("entity_static", torch.zeros(vocab + 1, static_dim))
@@ -127,8 +124,6 @@ class BattleNet(nn.Module):
         if auxiliary:
             self.resource_diff = nn.Linear(width, 3)
             self.enemy_cycle = nn.Linear(width, 8 * 5)
-            self.enemy_next_play = nn.Linear(width, 9)
-            self.enemy_next_lane = nn.Linear(width, 1)
             self.future_lanes = nn.Linear(width, len(AUX_HORIZONS) * 5)
             self.future_spatial = nn.Conv2d(64, 6, 1)
         x, y = torch.meshgrid(torch.linspace(-1, 1, 18), torch.linspace(-1, 1, 32), indexing="xy")
@@ -159,13 +154,6 @@ class BattleNet(nn.Module):
             ).float(),
         )
         self.register_buffer("bits", torch.arange(8))
-
-    def _load_from_state_dict(self, state_dict, prefix, *args):
-        # Releases predating the schedule used a fixed Python scalar.
-        key = prefix + "slot_floor"
-        if key not in state_dict:
-            state_dict[key] = self.slot_floor.new_full((), self._initial_slot_floor())
-        super()._load_from_state_dict(state_dict, prefix, *args)
 
     def embed(self, ids, entity=False):
         features = self.entity_static if entity else self.card_static
@@ -315,10 +303,11 @@ class BattleNet(nn.Module):
         command_mask = torch.cat((torch.ones_like(n, dtype=torch.bool), legal), -1)
         if self.game_prior:
             p_wait = self.wait_reference
-            raw_slot = masked_logs(slot, legal)
-            slot_mass = (1 - n * self.slot_floor) * raw_slot.exp() + legal * self.slot_floor
+            raw_slot = masked_logs(slot, legal).masked_fill(~legal, 0.0)
+            # Preserve the slot KL gradient at tiny legal probabilities when the floor reaches zero.
+            log_slot_mass = torch.logaddexp(raw_slot + torch.log1p(-n * self.slot_floor), self.slot_floor.log())
             gate = wait + math.log(p_wait / (1 - p_wait))
-            play = F.logsigmoid(-gate) + slot_mass.clamp_min(1e-30).log()
+            play = F.logsigmoid(-gate) + log_slot_mass
             cmd = torch.cat((F.logsigmoid(gate), play), 1)
         else:
             cmd = torch.cat((wait, slot), 1)
@@ -329,8 +318,6 @@ class BattleNet(nn.Module):
             outputs = (*outputs, (
                 self.resource_diff(meta).float(),
                 self.enemy_cycle(meta).reshape(b, 8, 5).float(),
-                self.enemy_next_play(meta).float(),
-                self.enemy_next_lane(meta).squeeze(1).float(),
                 self.future_lanes(meta).reshape(b, len(AUX_HORIZONS), 5).float(),
                 self.future_spatial(keys).flatten(2).float(),
             ))

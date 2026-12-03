@@ -13,7 +13,7 @@ from ..base import Observation, PolicyOutput, Prediction, Transition, frame_rows
 from .arena import (ACTION_FIELDS, ENCODER_FIELDS, FIELDS, METRICS, NUM_DISTS, Batch, Cmd, entity_limit,
                     load_champion, trim_entities)
 from .bots import BOTS, actions
-from .policy import Policy, PrivilegedCritic, logs, sample_terms, tensor_obs
+from .policy import Policy, PrefixOrder, PrivilegedCritic, logs, sample_terms, tensor_obs
 from .tactics import summarize as summarize_tactics
 
 
@@ -190,9 +190,12 @@ class Adapter:
             value, _, q = model.evaluate(private, state, with_q=True)
             return value, q
 
-    def rehydrate(self, model, obs, lengths, hidden=None):
+    def prefix_order(self, lengths):
+        return PrefixOrder(torch.from_numpy(lengths), self.device)
+
+    def rehydrate(self, model, order, obs, hidden=None):
         with self.amp():
-            return model.rehydrate(obs, lengths, hidden)
+            return order.rehydrate(model, obs, hidden)
 
     @staticmethod
     def rollout_metrics(rollout):
@@ -276,7 +279,7 @@ class Adapter:
         target = private["belief_target"][mask]
         p = F.smooth_l1_loss(position[mask], target[..., :2])
         v = F.smooth_l1_loss(velocity[mask], target[..., 2:])
-        label = private["belief_cast"].reshape_as(mask)[mask].long()
+        label = private["belief_cast"].reshape(cast.shape[:-1])[mask].long()
         belief = p + v + F.cross_entropy(cast[mask], label)
         hp_target, valid = (torch.as_tensor(v[index], device=self.device)[mask]
                             for v in (targets["hp"], targets["hp_valid"]))

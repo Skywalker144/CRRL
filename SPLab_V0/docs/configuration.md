@@ -5,7 +5,7 @@
 | `env.cfg` | Game, roster or deck, workers and environment count |
 | `net.cfg` | Policy width, depth, attention and critic |
 | `selfplay.cfg` | Surrogate, search budgets, magnet, exploration, prior, opponent pool and oracle parameters |
-| `train.cfg` | Rollout, behavior temperature, BPTT, minibatch, optimizer, returns, precision and auxiliary loss |
+| `train.cfg` | Rollout, behavior temperature, BPTT, minibatch, optimizer, deployment EMA, returns, precision and auxiliary loss |
 | `run.cfg` | Seed, device, budget, deployment snapshots, evaluation and plots |
 
 The frozen dataclasses are the setting registry and source of defaults. The parser merges display groups into each file's key namespace. A duplicate definition in that namespace or an unknown key fails with the source location. `@include path` and `@include = path` expand relative to the containing file in encounter order. Each file's `.cfg.local` applies after its includes and assignments. Parent directories are inherited through explicit includes.
@@ -28,7 +28,9 @@ The optional run argument `--allocator-limit-mib` sets a process-local CUDA allo
 
 The optional `[checkpoints] max_snapshots` setting keeps the initial deployment and the newest publications within the cap. In mixed leagues it also caps the matchmaking archive independently. The Aatrox, bushes, X-Bow and top-lane mixed league profiles use 32 entries per set. Metrics and evaluation records accumulate for the full run. Use a new output directory when changing retention, since the retained opponents affect matchmaking.
 
-`--weights` loads compatible policy weights to start a new run. `--resume` restores committed optimizer, learning rate controller, model, magnet, population and random generator state. Each update deterministically seeds fresh simulators from the run RNG. Runs save their effective `config.json`, Git and platform metadata in `source.json`, a source archive, an update journal, metrics and published checkpoints.
+`--weights` loads compatible policy weights to start a new run. `--resume` requires an identical effective configuration and restores committed learner and deployment weights, update and optimizer-step counts, optimizer, learning-rate controller, magnet, population, opponent statistics, and random generator state. Fresh simulator sessions draw seeds from the restored run RNG. LoL carries live duels between updates within a process and starts fresh duels when the process resumes. Runs save their effective `config.json`, Git and platform metadata in `source.json`, a source archive, an update journal, metrics and published checkpoints.
+
+`magnet_ema_interval` in `selfplay.cfg` and `policy_ema_interval` in `train.cfg` both default to `update`. The explicit `step` setting measures decay in optimizer steps. `magnet_tau` is the incoming learner weight, while `policy_ema` is the retained deployment weight. `ema_warmup` uses the sample count at the selected cadence. `pfsp_ema_alpha` in `selfplay.cfg` is the incoming weight of each completed match score. The setting registry contains the shared defaults. [Settings](../python/splab/config.py) · [Algorithm semantics](algorithms.md)
 
 ## Experiments
 

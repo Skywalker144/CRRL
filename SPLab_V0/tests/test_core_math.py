@@ -143,7 +143,10 @@ def test_magnet_warmup_blend_and_directions(tmp_path):
     ref, = tracker.begin(model, 1)
     with torch.no_grad():
         model.weight.fill_(6)
-    tracker.advance(model, "step")
+    for _ in range(5):
+        tracker.advance(model, "step")
+    assert ref.weight.item() == 2
+    tracker.advance(model, "update")
     assert ref.weight.item() == 3
     a = policy([.2, .3, .5], [[.4, .6], [.9, .1], [.8, .2]])
     b = a.uniforms()
@@ -246,8 +249,9 @@ def test_stateless_trainer_resumes_optimizer_and_rng(tmp_path):
         def idle(self, action):
             return action[..., 0] == 0
 
-    cfg = Config(Environment(games=2), Network(privileged_critic=False), SelfPlay(surrogate="ripo"),
-                 Train(epochs=2, minibatch=4), Run(device="cpu"))
+    cfg = Config(Environment(games=2), Network(privileged_critic=False),
+                 SelfPlay(surrogate="ripo", magnet_mode="emagnet_rev", magnet_alpha=0.02),
+                 Train(epochs=2, minibatch=4, kl_target_low=0.006, kl_target_high=0.015), Run(device="cpu"))
     original = Trainer(cfg, tmp_path, Adapter(cfg))
     assert original.train()["episodes"] == 2
     save(tmp_path / "resume.pt", original.state())
@@ -256,8 +260,13 @@ def test_stateless_trainer_resumes_optimizer_and_rng(tmp_path):
     expected, actual = original.train(), restored.train()
     assert expected["update"] == actual["update"] == 2
     assert expected["loss"] == actual["loss"]
-    for left, right in zip(original.net.parameters(), restored.net.parameters(), strict=True):
-        torch.testing.assert_close(left, right, atol=0, rtol=0)
+    assert expected["lr_factor"] == actual["lr_factor"] > 1
+    assert original.rng.bit_generator.state == restored.rng.bit_generator.state
+    assert torch.equal(original.generator.get_state(), restored.generator.get_state())
+    assert original.magnet.age == restored.magnet.age == 0
+    for left, right in ((original.net, restored.net), (original.ema, restored.ema),
+                        (original.magnet.anchor, restored.magnet.anchor)):
+        torch.testing.assert_close(left.state_dict(), right.state_dict(), atol=0, rtol=0)
 
 
 def test_lol_full_grid_and_cr_placement_mixture():
