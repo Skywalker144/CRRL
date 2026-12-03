@@ -7,6 +7,7 @@ The legal mask is base64 of 2304 little-endian bits indexed by slot, row, column
 
 import argparse
 import base64
+from collections import deque
 from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -52,6 +53,120 @@ LOG = logging.getLogger(__name__)
 PSRO_ID = re.compile(r"p\d+")
 META_OPPONENTS = {"PRD Meta-Strategy": "prd", "Nash Meta-Strategy": "nash"}
 REPLAY_FILE = re.compile(r"human-\d+-[a-f0-9]{32}\.html")
+TOWER_NAMES = ("KingTower", "PrincessTower", "Cannoneer", "DaggerDuchess", "ChefTower")
+_TABLES_CACHE = None
+
+
+def _load_tables():
+    global _TABLES_CACHE
+    if _TABLES_CACHE is not None:
+        return _TABLES_CACHE
+    root = prepare_runtime().tables
+    tables = {}
+    for name in (
+        "spells_characters",
+        "spells_buildings",
+        "spells_other",
+        "characters",
+        "buildings",
+        "area_effect_objects",
+        "projectiles",
+    ):
+        raw = json.loads((root / f"{name}.json").read_text(encoding="utf-8"))
+        tables[name] = {k: v["columns"] for k, v in raw["rows"].items()}
+    _TABLES_CACHE = tables
+    return tables
+
+
+def _building_tile_size(row):
+    if row.get("TileSizeOverride") == 2 or (row.get("CollisionRadius") or 0) >= 1200:
+        return 4
+    if (row.get("CollisionRadius") or 0) <= 500:
+        return 2
+    return 3
+
+
+def build_card_meta(arena):
+    tables = _load_tables()
+    spells = {
+        **tables["spells_characters"],
+        **tables["spells_buildings"],
+        **tables["spells_other"],
+    }
+    units = {**tables["characters"], **tables["buildings"]}
+    aoes = tables["area_effect_objects"]
+    projs = tables["projectiles"]
+    spell_facts = arena.v.spell_facts()
+    unit_facts = arena.v.unit_facts()
+    card_types = arena.v.card_types()
+    meta = {}
+
+    def unit_entry(name, family="troop"):
+        row = units.get(name, {})
+        is_building = family in ("building", "tower") or bool(row.get("IsBuilding"))
+        return dict(
+            family="tower" if family == "tower" else ("building" if is_building else "troop"),
+            tile_size=_building_tile_size(row) if is_building else 1,
+            range=round((row.get("Range") or 0) / 1000, 2),
+            min_range=round((row.get("MinimumRange") or 0) / 1000, 2),
+            spell_radius=0.0,
+            spell_roll=0.0,
+            deploy_ms=int(row.get("DeployTime") or (0 if family == "tower" else 1000)),
+            lifetime_ms=int(row.get("LifeTime") or 0),
+            enemy_side=False,
+            on_water=False,
+            on_buildings=False,
+            flies=bool(row.get("FlyingHeight")),
+            summon_count=1,
+        )
+
+    for tower in TOWER_NAMES:
+        if tower in units:
+            meta[tower] = unit_entry(tower, "tower")
+
+    for name in arena.catalog.names:
+        cid = arena.v.card_id(name)
+        srow = spells.get(name, {})
+        family = card_types.get(cid, "troop")
+        uf = unit_facts.get(cid)
+        sf = spell_facts.get(cid)
+        uname = arena.v.vocabulary[uf.unit] if uf is not None else (
+            srow.get("SummonCharacter") or (srow.get("SummonCharactersList") or [None])[0]
+        )
+        urow = units.get(uname, {}) if uname else {}
+        is_building = family == "building" or bool(urow.get("IsBuilding"))
+        aoe = aoes.get(srow.get("AreaEffectObject") or urow.get("SpawnAreaEffectObject") or "", {})
+        proj = projs.get(srow.get("Projectile") or aoe.get("Projectile") or "", {})
+        radius_u = (sf.radius if sf is not None else 0) or srow.get("Radius") or aoe.get("Radius") or proj.get("Radius") or 0
+        roll_u = sf.roll if sf is not None else 0
+        meta[name] = dict(
+            family=family,
+            tile_size=_building_tile_size(urow) if is_building else 1,
+            range=round(((uf.range if uf is not None else 0) or urow.get("Range") or 0) / 1000, 2),
+            min_range=round((urow.get("MinimumRange") or 0) / 1000, 2),
+            spell_radius=round(radius_u / 1000, 2),
+            spell_roll=round(roll_u / 1000, 2),
+            deploy_ms=int(srow.get("CustomDeployTime") or urow.get("DeployTime") or 1000),
+            lifetime_ms=int(urow.get("LifeTime") or 0),
+            enemy_side=bool(srow.get("CanDeployOnEnemySide")),
+            on_water=bool(srow.get("CanPlaceOnWater")),
+            on_buildings=bool(srow.get("CanPlaceOnBuildings")),
+            flies=bool(urow.get("FlyingHeight")),
+            summon_count=int(arena.catalog.cards.get(name, {}).get("summon_count") or 1),
+        )
+        extra_units = [
+            uname,
+            srow.get("SummonCharacterSecond"),
+            *(srow.get("SummonCharactersList") or ()),
+            urow.get("SpawnCharacter"),
+            urow.get("DeathSpawnCharacter"),
+            proj.get("SpawnCharacter"),
+            aoe.get("SpawnCharacter"),
+        ]
+        for child in extra_units:
+            if child and child in units and child not in meta:
+                meta[child] = unit_entry(child, "building" if units[child].get("IsBuilding") else "troop")
+    return meta
 
 
 class RequestError(ValueError):
@@ -149,8 +264,15 @@ class Match:
         self.net = None
         self.update = None
         self.opponent = None
-        self.paused = False
-        self.new_game({"opponent": checkpoint.name if checkpoint else "PekkaBot"})
+        self.paused = True
+        self._card_meta = build_card_meta(arena)
+        self.queue = deque(maxlen=4)
+        self.notice_id = 0
+        self.action_notice = None
+        default_opponent = checkpoint.name if checkpoint else (
+            "PekkaBot" if set(arena.catalog.names) == set(DECK) else "ScriptedBot"
+        )
+        self.new_game({"opponent": default_opponent, "paused": True})
 
     def options(self):
         self._options, self._mixtures = runs_opponents(self.runs_folder)
@@ -198,6 +320,7 @@ class Match:
         human = payload.get("human_seat", getattr(self, "human", 0))
         sampling = payload.get("sampling", getattr(self, "sampling", "normal"))
         speed = payload.get("speed", getattr(self, "speed", 1.0))
+        paused = payload.get("paused", False)
         options = self.options()
         if not isinstance(opponent, str) or opponent not in options:
             raise RequestError("未知对手")
@@ -207,6 +330,8 @@ class Match:
             raise RequestError("席位必须为 0（蓝）或 1（红）")
         if sampling not in SAMPLING:
             raise RequestError("未知采样模式")
+        if type(paused) is not bool:
+            raise RequestError("paused 必须是布尔值")
         self._check_speed(speed)
 
         path = options[opponent]
@@ -231,16 +356,19 @@ class Match:
         if arena is not self.arena:
             self.arena.close()
             self.arena = arena
+            self._card_meta = build_card_meta(arena)
         self.bot, self.net, self.update = bot, net, update
         self.human, self.ai = human, 1 - human
         self.seed, self.opponent, self.sampling, self.speed = seed, opponent, sampling, float(speed)
         self.selected_policy = path.name if path is not None else None
         self.id = uuid4().hex
         self.rng = np.random.default_rng([seed, self.ai])
-        self.paused = self.ended = False
+        self.paused = paused
+        self.ended = False
         self.result = None
         self.error = None
-        self.queued = None
+        self.queue.clear()
+        self.action_notice = None
         self.plays = []
         self.trace = []
         self.win = None
@@ -279,15 +407,23 @@ class Match:
             action = schema.play(slot, col, row)
         except ValueError as exc:
             raise RequestError("手牌或落点编号超出棋盘范围") from exc
-        if self.queued is not None:
-            raise RequestError("已有一张牌等待下一个决策步", 409)
+        if len(self.queue) >= self.queue.maxlen:
+            raise RequestError("出牌队列已满，请稍候", 409)
+        if any(item["slot"] == slot for item in self.queue):
+            raise RequestError("该卡槽已在排队中", 409)
         card = self.card(self.frame[2][self.human][2][slot])
-        if ("card" in payload and payload["card"] != card
-                or not self.arena.v.masks[0, self.human, action]):
+        if "card" in payload and payload["card"] != card:
+            raise RequestError("手牌已更新，请重新选牌", 409)
+        if not self.arena.v.masks[0, self.human, action]:
             raise RequestError("这张牌当前无法在此落点部署", 409)
-        self.queued = action
+        cost = int(self.arena.get("hand_cost")[self.human][slot])
+        elixir, reserved = self.frame[2][self.human][0], self.frame[2][self.human][1]
+        queued_cost = sum(item["cost"] for item in self.queue)
+        if (elixir - reserved) / 10000 - queued_cost + 1e-6 < cost:
+            raise RequestError("圣水不足，无法连续排队该牌", 409)
+        self.queue.append(dict(action=action, slot=slot, col=col, row=row, card=card, cost=cost))
         return dict(accepted=True, game_id=self.id, decision_tick=self.frame[0],
-                    action=action, slot=slot, col=col, row=row)
+                    action=action, slot=slot, col=col, row=row, state=self.state())
 
     def card(self, index):
         return self.arena.v.vocabulary[index] if index >= 0 else None
@@ -296,12 +432,28 @@ class Match:
     def world(seat, x, y):
         return (18000 - x, 32000 - y) if seat == 1 else (x, y)
 
+    def _play_world(self, seat, card, col, row):
+        if self._card_meta.get(card, {}).get("tile_size") == 2:
+            sx, sy = (col * 1000, (row + 1) * 1000) if seat == 1 else ((col + 1) * 1000, row * 1000)
+        else:
+            sx, sy = col * 1000 + 500, row * 1000 + 500
+        return self.world(seat, sx, sy)
+
     def step(self):
         start = perf_counter()
         arena, tick = self.arena, self.frame[0]
         masks = arena.v.masks[0]
         actions = [0, 0]
-        actions[self.human] = self.queued or 0
+        human_action = 0
+        while self.queue:
+            item = self.queue.popleft()
+            current_card = self.card(self.frame[2][self.human][2][item["slot"]])
+            if current_card == item["card"] and masks[self.human, item["action"]]:
+                human_action = item["action"]
+                break
+            self.notice_id += 1
+            self.action_notice = dict(id=self.notice_id, message=f"{item['card']} 排队落点已失效")
+        actions[self.human] = human_action
         if self.bot is not None:
             actions[self.ai] = int(self.bot(arena.raw[self.ai], masks[self.ai], self.rng))
         else:
@@ -332,17 +484,17 @@ class Match:
         for seat, action in enumerate(actions):
             if action:
                 slot, col, row = arena.s.decode(action)
-                x, y = self.world(seat, col * 1000 + 500, row * 1000 + 500)
-                played.append(dict(tick=tick, seat=seat, card=self.card(seats[seat][2][slot]),
-                                   x=x, y=y))
+                card_name = self.card(seats[seat][2][slot])
+                x, y = self._play_world(seat, card_name, col, row)
+                played.append(dict(tick=tick, seat=seat, card=card_name, x=x, y=y))
         recorded = [tick, entities, [q[:4] + [a] + q[5:] for q, a in zip(seats, actions)]]
         arena.advance(actions)
         self.trace.append(recorded)
         self.plays.extend(played)
-        self.queued = None
         self.frame = visible_frame(arena, 0, (0, 0))
         self.ended = bool(arena.boundary()[0])
         if self.ended:
+            self.queue.clear()
             if arena.failed[0]:
                 self.result = "error"
                 self.error = "引擎提前结束了对局"
@@ -408,22 +560,30 @@ class Match:
         remaining = int(arena.get("section_left_ms")[human])
         overtime = bool(arena.get("overtime")[human])
         full_bar = int(arena.get("full_bar_ms")[human])
+        queued_items = []
+        for item in self.queue:
+            qx, qy = self._play_world(human, item["card"], item["col"], item["row"])
+            queued_items.append(dict(slot=item["slot"], col=item["col"], row=item["row"],
+                                     card=item["card"], cost=item["cost"], x=qx, y=qy))
         state = dict(
             game_id=self.id, tick=tick, remaining_ms=remaining, overtime=overtime,
             elixir_multiplier=round(28000 / full_bar) if full_bar > 0 else 1,
             tiebreak=not self.ended and remaining == 0 and overtime,
             play_open_in_ticks=int(arena.get("play_open_in_ticks")[human]),
             human_seat=human, opponent=self.opponent, update=self.update,
-            sampled_policy=self.selected_policy if self.opponent in META_OPPONENTS else None,
+            sampled_policy=self.selected_policy if self.opponent in self._mixtures else None,
             opponents=list(self.options()), device=str(self.device) if self.net is not None else None,
-            rules=arena.v.data_version, deck=list(arena.catalog.names), sampling=self.sampling, speed=self.speed,
+            rules=arena.v.data_version, deck=list(arena.catalog.names), card_meta=self._card_meta,
+            sampling=self.sampling, speed=self.speed,
             paused=self.paused, ended=self.ended, result=self.result, error=self.error, seed=self.seed,
             sides=sides, entities=self._visible_entities(),
             human=dict(elixir=elixir / 10000, reserved=reserved / 10000,
                        hand=[self.card(card) for card in hand],
                        costs=arena.get("hand_cost")[human].tolist(), next_card=self.card(next_card),
                        pending=pending),
-            legal_mask=packed, queued=self.queued is not None, recent_plays=self._recent_plays(tick),
+            legal_mask=packed, queued=bool(self.queue), queued_items=queued_items,
+            action_notice=self.action_notice,
+            recent_plays=self._recent_plays(tick),
             step_ms=self.step_ms,
         )
         if perspective:
@@ -507,7 +667,7 @@ class GameLoop:
                         LOG.exception("Game step failed")
                         game.ended, game.result = True, "error"
                         game.error = "对局推进失败，可重新开局"
-                        game.queued = None
+                        game.queue.clear()
                     interval = STEP_SECONDS / game.speed
                     deadline += interval
                     now = monotonic()
