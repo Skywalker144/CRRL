@@ -9,6 +9,7 @@ from torch.nn.utils.rnn import PackedSequence
 from torch.utils.checkpoint import checkpoint
 
 from ...core.action_space import ActionTree, Head, chosen, masked_logs, row as command_row
+from ..base import to_device
 from .arena import CHAMPIONS, Cmd, FIELDS, NUM_CMDS, NUM_DIRS, NUM_DISTS, NUM_ENTITY_KINDS, OBS_NAMES, global_fields
 
 FIGHTER_CARDINALITIES = (len(CHAMPIONS), 4, NUM_CMDS, 3, 2, 4, 5, 2)
@@ -16,7 +17,7 @@ ENTITY_CARDINALITIES = (4, NUM_ENTITY_KINDS, 2)
 
 
 def tensor_obs(obs, device):
-    return {key: torch.as_tensor(value, device=device) for key, value in obs.items()}
+    return {key: to_device(value, device) for key, value in obs.items()}
 
 
 class FiLM(nn.Module):
