@@ -124,6 +124,7 @@ class Train:
     minibatch: int = 256
     bf16: bool = True
     cuda_graph: bool = False
+    compact_learner_entities: bool = field(default=False, kw_only=True)
     policy_ema: float = 0.98
     policy_ema_interval: str = "update"
     behavior_temperature: float = 1.0
@@ -283,6 +284,7 @@ class Config:
         if e.enable_bushes:
             require(e.game == "lol" and e.champions == ("aatrox",), "Bush vision requires an Aatrox mirror")
             require(s.search_mode == "none", "Full-state search cannot act under fog of war")
+        require(not t.compact_learner_entities or e.game == "cr", "compact_learner_entities requires CR")
         if e.game == "lol":
             require(e.champions and set(e.champions) <= set(CHAMPIONS)
                     and len(set(e.champions)) == len(e.champions), "Invalid LoL champion roster")

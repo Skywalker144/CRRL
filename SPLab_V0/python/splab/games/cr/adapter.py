@@ -8,7 +8,7 @@ from ...config import CR_SLOT_KL_INITIAL, Config
 from ...core.action_space import (ActionTree, Head, categorical_entropy, categorical_kl, chosen,
                                   logsumexp, row, weighted)
 from ...core.schedules import scale
-from ..base import PolicyOutput, Prediction, frame_rows
+from ..base import PolicyOutput, Prediction, frame_rows, to_device
 from .actor import Actor, sample_heads
 from .arena import DECISION_SECONDS, ENTITY, OBS_VERSION
 from .battle import BattleNet, CommandCritic
@@ -21,7 +21,15 @@ CARD_FAMILIES = ("troop", "building", "spell")
 
 
 def tensors(obs, device):
-    return {k: torch.as_tensor(v, device=device) for k, v in obs.items()}
+    return {k: to_device(v, device) for k, v in obs.items()}
+
+
+def compact_entities(entities):
+    # Only a common suffix of invalid IDs is dispensable. Live rows beyond
+    # the attention limit still contribute to the spatial grid.
+    used = np.flatnonzero((entities[..., 0] > 0).any(axis=0))
+    width = (int(used[-1]) // 8 + 1) * 8 if len(used) else 8
+    return np.ascontiguousarray(entities[:, :width])
 
 
 def arena_identity(arena):
@@ -139,13 +147,8 @@ class Adapter:
             if actor is None:
                 actor = self._actors[model] = Actor(model, self.device, bf16=self.config.train.bf16)
             rows = len(obs["ent"])
-            bucket = max(8, 1 << (rows - 1).bit_length())
-            uniform = np.zeros((bucket, 2), dtype=np.float32)
-            uniform[:rows] = torch.rand((rows, 2), generator=generator, device="cpu").numpy()
-            if rows != bucket:
-                indices = np.minimum(np.arange(bucket), rows - 1)
-                obs = {name: array[indices] for name, array in obs.items()}
-            action, logp, value, shape = (x[:rows] for x in actor(obs, uniform))
+            uniform = torch.rand((rows, 2), generator=generator, device="cpu").numpy()
+            action, logp, value, shape = actor(obs, uniform, padded_rows=max(8, 1 << (rows - 1).bit_length()))
             return PolicyOutput(action, logp, value, shape=shape)
         pred = self.forward(model, tensors(obs, self.device), None)
         cmd = pred.policy.cmd
@@ -175,9 +178,9 @@ class Adapter:
         return Prediction(self.distribution(cmd, pos, mask), value, aux=extra[0] if len(extra) == 2 else (),
                           shape=extra[-1], command_features=features)
 
-    @staticmethod
-    def rows(frames, times, seats, device):
-        return frame_rows(frames, times, seats, device, padded=("events", 2))
+    def rows(self, frames, times, seats, device):
+        prepare = ("ent", compact_entities) if self.config.train.compact_learner_entities else None
+        return frame_rows(frames, times, seats, device, padded=("events", 2), prepare_field=prepare)
 
     @staticmethod
     def idle(actions):
