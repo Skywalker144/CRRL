@@ -2,14 +2,16 @@
 
 from collections import OrderedDict, defaultdict
 from contextlib import closing, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from inspect import Parameter, signature
+import math
 from pathlib import Path
 import time
 from typing import Iterator
 
 import numpy as np
 import torch
+from torch import nn
 from torch.nn import functional as F
 
 from ..config import Config
@@ -32,6 +34,25 @@ class _Stream:
     critic_state: torch.Tensor | None
     reference_state: torch.Tensor | None
     seat_opponents: list[Path | None]
+    age: np.ndarray | None = None
+    prefix_public: dict[str, np.ndarray] = field(default_factory=dict)
+    prefix_private: dict[str, np.ndarray] = field(default_factory=dict)
+
+    def remember(self, obs, adapter, privileged):
+        seats = np.arange(len(self.age))
+
+        def append(prefix, fields, keys):
+            for key in keys:
+                value = fields[key]
+                if key not in prefix:
+                    prefix[key] = np.empty((len(seats), adapter.max_steps, *value.shape[1:]),
+                                           dtype=value.dtype)
+                prefix[key][seats, self.age] = value
+
+        append(self.prefix_public, obs.public, getattr(adapter, "prefix_public_fields", obs.public))
+        if privileged:
+            append(self.prefix_private, obs.private, getattr(adapter, "prefix_private_fields", obs.private))
+        self.age += 1
 
 
 def device_generator(adapter, seed):
@@ -87,6 +108,12 @@ class Trainer:
         self.privileged_value = self.critic is not None and config.network.privileged_critic
         self.ema = self.frozen()
         self._opponents = OrderedDict()
+        self._fixed_slots = (not self.adapter.recurrent and config.train.cuda_graph and self.device.type == "cuda")
+        self._rollout_learner: nn.Module | None = None
+        self._opponent_slots: list[nn.Module] = []
+        self._slot_paths: list[Path | None] = []
+        self._slot_last_used: list[int] = []
+        self._slot_tick = 0
         self._streams: dict[str, _Stream] = {}
         self.reset("learner", seed, None, reuse_initial=True)
 
@@ -94,6 +121,13 @@ class Trainer:
         for stream in self._streams.values():
             stream.session.close()
         self._streams.clear()
+        if not self.adapter.recurrent and hasattr(self.adapter, "clear_actors"):
+            self.adapter.clear_actors(set())
+        self._opponents.clear()
+        self._opponent_slots.clear()
+        self._slot_paths.clear()
+        self._slot_last_used.clear()
+        self._rollout_learner = None
 
     def frozen(self):
         return magnets.frozen_copy(self.net)
@@ -114,25 +148,53 @@ class Trainer:
             self.net.load_state_dict(payload["model"])
         if self.critic is not None and not reuse_initial:
             self.critic.load_state_dict(initialized(self.adapter, seed + 1, self.adapter.critic).state_dict())
-        parameters = list(self.net.parameters())
-        if self.critic is not None:
-            parameters.extend(self.critic.parameters())
-        self.optimizer = torch.optim.AdamW(parameters, lr=self.config.train.lr, eps=1e-5,
-                                           weight_decay=self.config.train.weight_decay,
-                                           fused=self.device.type == "cuda")
+        train = self.config.train
+        optimizer_kwargs = dict(lr=train.lr, eps=1e-5, weight_decay=train.weight_decay,
+                                fused=self.device.type == "cuda")
+        self.optimizer = torch.optim.AdamW(self.net.parameters(), **optimizer_kwargs)
+        self.critic_optimizer = (torch.optim.AdamW(self.critic.parameters(), **optimizer_kwargs)
+                                 if self.critic is not None else None)
+        self.optimizers = (self.optimizer, self.critic_optimizer) if self.critic_optimizer else (self.optimizer,)
         self.scope, self.seed, self.update = scope, seed, 0
         self.grad_steps = 0
         self.rng = np.random.default_rng(seed)
         self.generator = device_generator(self.adapter, seed + 1)
-        train = self.config.train
         self.lr = KLAdaptiveLR(train.kl_target, low=train.kl_target_low, high=train.kl_target_high,
                                up=train.kl_lr_up, down=train.kl_lr_down,
                                min_scale=train.lr_scale_min, max_scale=train.lr_scale_max)
         self.anchor_kl = 0.0
         self.magnet = magnets.Magnet(self.config.selfplay, self.folder / "magnets" / scope, self.frozen,
                                      defer_cleanup=self.config.selfplay.league_mode == "mixed_league")
-        if not self.adapter.recurrent:
+        if not self.adapter.recurrent and not self._fixed_slots:
             self.adapter.clear_actors({self.net})
+        if keep_stream and not reuse_initial:
+            self._refresh_stream()
+
+    @torch.no_grad()
+    def _refresh_stream(self, *, actor_seats=None):
+        stream = self._streams.get(self.scope)
+        if stream is None or stream.age is None:
+            return
+
+        def refresh(model, state, prefix, seats):
+            seats = seats[np.argsort(stream.age[seats], kind="stable")]
+            train = self.config.train
+            batch = max(1, train.minibatch // train.bptt)
+            for offset in range(0, len(seats), batch):
+                group = seats[offset:offset + batch]
+                lengths = stream.age[group]
+                obs = {key: torch.as_tensor(values[group, :lengths[-1]].swapaxes(0, 1), device=self.device)
+                       for key, values in prefix.items()}
+                state[:, :, group] = self.adapter.rehydrate(model, obs, torch.from_numpy(lengths))
+
+        alive = stream.age > 0
+        if actor_seats is not None:
+            refresh(self.net, stream.hidden, stream.prefix_public, actor_seats[alive[actor_seats]])
+            return
+        learner = np.fromiter((path is None for path in stream.seat_opponents), dtype=bool, count=len(alive))
+        refresh(self.net, stream.hidden, stream.prefix_public, np.flatnonzero(alive & learner))
+        if self.privileged_value:
+            refresh(self.critic, stream.critic_state, stream.prefix_private, np.flatnonzero(alive))
 
     def policy(self, *, update=None):
         return dict(version=CHECKPOINT_VERSION, kind="splab-policy",
@@ -167,12 +229,48 @@ class Trainer:
             chosen = self.rng.choice(len(opponents), size=limit, p=[opp.weight for opp in opponents])
             ids, counts = np.unique(chosen, return_counts=True)
             opponents = tuple(Opponent(opponents[i].file, float(n / limit)) for i, n in zip(ids, counts))
+        if self._fixed_slots:
+            return opponents, self._slot_roster([item.file for item in opponents], limit)
         models = [self.net]
+        if self.scope in self._streams:
+            limit = max(2 * limit, len(opponents) + 3)
         for item in opponents:
             models.append(self._load_opponent(item.file, limit))
         if not self.adapter.recurrent:
             self.adapter.clear_actors(set(models))
         return opponents, tuple(models)
+
+    def _slot_roster(self, paths, limit):
+        if self._rollout_learner is None:
+            self._rollout_learner = self.frozen()
+        self._rollout_learner.load_state_dict(self.net.state_dict())
+        models = [self._rollout_learner]
+        requested = set(paths)
+        # Reserve hits before any miss can overwrite a slot used by this rollout.
+        slots = {path: idx for idx, path in enumerate(self._slot_paths) if path in requested}
+        for path in paths:
+            idx = slots.get(path)
+            if idx is None:
+                payload = load(path)
+                verify_policy(payload, self.adapter)
+                if len(self._opponent_slots) < limit:
+                    idx = len(self._opponent_slots)
+                    slot = self.frozen()
+                    slot.load_state_dict(payload["model"])
+                    self._opponent_slots.append(slot)
+                    self._slot_paths.append(path)
+                    self._slot_last_used.append(0)
+                else:
+                    idx = min((i for i, resident in enumerate(self._slot_paths) if resident not in requested),
+                              key=self._slot_last_used.__getitem__)
+                    self._slot_paths[idx] = None
+                    self._opponent_slots[idx].load_state_dict(payload["model"])
+                    self._slot_paths[idx] = path
+                slots[path] = idx
+            self._slot_tick += 1
+            self._slot_last_used[idx] = self._slot_tick
+            models.append(self._opponent_slots[idx])
+        return tuple(models)
 
     def assign(self, games, assignment, opponents, historical_ratio=1.0):
         if len(games):
@@ -246,7 +344,8 @@ class Trainer:
             seat_opponents = stream.seat_opponents
             path_to_label = {opp.file: i + 1 for i, opp in enumerate(opponents)}
             model_list = list(models)
-            limit = max(self.config.selfplay.active_opponents, len(model_list) + 4)
+            new_learner_seats = []
+            limit = max(2 * self.config.selfplay.active_opponents, len(model_list) + 2)
             assignment = np.zeros(rows, dtype=np.int64)
             for seat_idx, path in enumerate(seat_opponents):
                 if path is None:
@@ -260,7 +359,10 @@ class Trainer:
                     else:
                         seat_opponents[seat_idx] = None
                         label = 0
+                        new_learner_seats.append(seat_idx)
                 assignment[seat_idx] = label
+            if new_learner_seats:
+                self._refresh_stream(actor_seats=np.asarray(new_learner_seats))
             models = tuple(model_list)
             mixture_counts = None
             if mixture is not None:
@@ -283,7 +385,8 @@ class Trainer:
             seat_opponents = [None if label == 0 else opponents[label - 1].file for label in assignment]
             session = adapter.session(games, native_seed(self.rng), training=True)
             if persistent:
-                stream = _Stream(session, hidden, critic_state, reference_state, seat_opponents)
+                age = np.zeros(rows, dtype=np.intp) if adapter.recurrent else None
+                stream = _Stream(session, hidden, critic_state, reference_state, seat_opponents, age=age)
                 self._streams[self.scope] = stream
         init_hidden = hidden.clone() if hidden is not None else None
         init_critic = critic_state.clone() if critic_state is not None else None
@@ -294,6 +397,8 @@ class Trainer:
             steps = adapter.max_steps if complete_games else train.rollout_steps
             for t in range(steps):
                 frame = session.observe(training=True)
+                if stream is not None and stream.age is not None:
+                    stream.remember(frame, adapter, self.privileged_value)
                 frames.append(frame)
                 active.append(live & (assignment == 0))
                 step_actions = np.zeros((rows, len(adapter.head_names)), dtype=np.int64)
@@ -373,6 +478,8 @@ class Trainer:
                     if not live.any():
                         break
                 elif result.done.any():
+                    if stream.age is not None:
+                        stream.age[ends[-1]] = 0
                     for state in (hidden, critic_state, reference_state):
                         if state is not None:
                             state[:, :, ends[-1]] = 0
@@ -418,6 +525,19 @@ class Trainer:
                     auxiliary = session.target_collector.targets((~np.maximum.accumulate(ends, axis=0)) | ends)
 
         value = np.stack(probs)
+        actions_arr = np.stack(actions)
+        mask_unselectable = getattr(adapter, "mask_unselectable", False)
+        choice_active = active
+        if mask_unselectable:
+            selectable = np.stack([adapter.selectable_mask(frame.public) for frame in frames])
+            selected = active & selectable
+            if selected.any():
+                choice_active = selected
+        adv_floor = 1e-6 if mask_unselectable else 1e-5
+
+        def action_lambdas(pair):
+            return np.where(adapter.idle(actions_arr), *pair).astype(np.float32)
+
         win_rewards = np.stack(scores)
         old_logp = np.stack(terms) if search_targets is None else None
         behavior_logp = np.stack(behavior_terms) if vtrace else None
@@ -431,26 +551,36 @@ class Trainer:
             correction = dict(log_pi=joint(old_logp), log_mu=joint(behavior_logp),
                               rho_bar=train.vtrace_rho_bar, c_bar=train.vtrace_c_bar)
 
-        def estimates(values, rewards, gamma=1.0):
+        def estimates(values, rewards, gamma=1.0, *, policy_lam=train.lambda_a, target_lam=train.lambda_v):
             if vtrace:
                 return returns.vtrace_returns(values, rewards, ends, lam=train.lambda_v, gamma=gamma, **correction)
-            targets = returns.lambda_returns(values, rewards, ends, train.lambda_v, gamma=gamma)
-            advantage = returns.gae(values, rewards, ends, train.lambda_a, gamma=gamma)
-            return targets, returns.normalize(advantage, active)
+            targets = returns.lambda_returns(values, rewards, ends, target_lam, gamma=gamma)
+            advantage = (targets - values[:-1] if target_lam is policy_lam
+                         else returns.gae(values, rewards, ends, policy_lam, gamma=gamma))
+            return targets, returns.normalize(advantage, choice_active, floor=adv_floor)
 
         if search_targets is None:
-            targets, advantage = estimates(value, win_rewards)
+            policy_lam = train.lambda_a
+            if train.event_lambdas and not vtrace:
+                policy_lam = action_lambdas(train.event_lambdas)
+            targets, advantage = estimates(value, win_rewards, policy_lam=policy_lam)
         else:
             targets = returns.lambda_returns(value, win_rewards, ends, lam=1)
             advantage = None
         shape_targets = None
         shape_w = self._shape_weight()
         if train.shape_weight:
-            shape_targets, shape_adv = estimates(np.stack(shape_values), np.stack(shape_rewards), train.shape_gamma)
+            pair = getattr(adapter, "shape_event_lambdas", ())
+            shape_lambdas = {}
+            if pair and not vtrace:
+                shape_lam = action_lambdas(pair)
+                shape_lambdas = dict(policy_lam=shape_lam, target_lam=shape_lam)
+            shape_targets, shape_adv = estimates(
+                np.stack(shape_values), np.stack(shape_rewards), train.shape_gamma, **shape_lambdas)
             if shape_w > 0:
                 advantage += shape_w * shape_adv
-                if train.shape_decay_updates > 0:
-                    advantage = returns.normalize(advantage, active)
+                if mask_unselectable or train.shape_decay_updates > 0:
+                    advantage = returns.normalize(advantage, choice_active, floor=adv_floor)
         if rnad_rewards:
             zero = np.zeros_like(value)
             rewards = np.stack(rnad_rewards)
@@ -467,7 +597,7 @@ class Trainer:
             stats.update(adapter.summarize_metrics(metrics, len(completed)))
         if search_targets is not None:
             stats["full_search_decisions"] = len(search_targets)
-        rollout = RolloutBatch(frames, np.stack(actions), old_logp, value, advantage, targets, ends, active,
+        rollout = RolloutBatch(frames, actions_arr, old_logp, value, advantage, targets, ends, active,
                                stats, shape_targets, behavior_logp, search_targets,
                                init_hidden=init_hidden, init_critic=init_critic)
         if hasattr(adapter, "rollout_metrics"):
@@ -545,7 +675,7 @@ class Trainer:
         anchor = self.magnet.anchor
         if anchor is not None and hasattr(self.net, "slot_floor") and hasattr(anchor, "slot_floor"):
             anchor.slot_floor.copy_(self.net.slot_floor)
-        old = self.frozen()
+        old = None if self._fixed_slots else self.frozen()
         references = self.magnet.begin(self.net, self.update)
         warmup_uniform = cfg.magnet_warmup_uniform and self.update < cfg.magnet_warmup
         magnet_cfg = replace(cfg, magnet_mode="uniform") if warmup_uniform and cfg.magnet_mode != "none" else cfg
@@ -561,6 +691,9 @@ class Trainer:
         rollout, auxiliary = self.collect(opponents, record=record,
                                           reference=references[0] if rnad and references else None,
                                           alpha=alpha, historical_ratio=historical_ratio)
+        if self._fixed_slots:
+            # The rollout learner already holds the pre-update policy for the SGD anchor.
+            old = self._rollout_learner
         rollout.frames = RolloutFrames(rollout.frames)
         if cfg.league_mode == "mixed_league" and not adapter.recurrent:
             # Frozen weights survive the role switch. Graph-private activation pools do not.
@@ -568,11 +701,13 @@ class Trainer:
         sampled_at = time.monotonic()
         base_lr = train.lr * scale(train.lr_schedule, self.update, train.lr_decay_updates,
                                    floor=train.lr_floor, hold=train.lr_hold_updates) * self.lr.factor
-        for group in self.optimizer.param_groups:
-            group["lr"] = base_lr
-        minibatch_metrics, minibatch_sizes = [], []
+        for optimizer in self.optimizers:
+            for group in optimizer.param_groups:
+                group["lr"] = base_lr
+        minibatch_metrics, minibatch_fields, minibatch_sizes = [], [], []
         one_epoch_steps = sgd_steps = seen_samples = 0
         kl_sum, kl_early_stopped = 0.0, False
+        mask_unselectable = getattr(adapter, "mask_unselectable", False)
         for epoch in range(train.epochs):
             batches = self.batches(rollout)
             for batch_index, (times, seats, mask, prefix) in enumerate(batches, start=1):
@@ -602,22 +737,32 @@ class Trainer:
                 features = {"with_command_features": True} if cfg.cf_regret_weight and not adapter.recurrent else {}
                 pred = adapter.forward(self.net, public, hidden, auxiliary=bool(train.auxiliary_weight), **features)
                 current = pred.policy.at(selected)
+                valid = current.legal[..., 1:].any(-1) if mask_unselectable else None
+                choice_w = valid.float() if valid is not None else None
+                choice_count = choice_w.sum() if choice_w is not None else None
+                choice_denom = choice_count.clamp_min(1) if choice_count is not None else None
+
+                def mean_choice(value):
+                    return value.mean() if choice_w is None else (value * choice_w).sum() / choice_denom
+
                 with torch.set_grad_enabled(train.anchor_beta > 0):
-                    anchor_kl = sum(chain_kl(current, old_tree)).mean()
+                    anchor_kl = mean_choice(sum(chain_kl(current, old_tree)))
                 if train.kl_limit > 0:
-                    next_kl_sum = kl_sum + float(anchor_kl.detach()) * batch_n
-                    if sgd_steps and next_kl_sum / (seen_samples + batch_n) > train.kl_limit:
-                        kl_early_stopped = True
-                        if epoch == 0:
-                            one_epoch_steps += sum(1 for _ in batches)
-                        break
-                    kl_sum = next_kl_sum
-                    seen_samples += batch_n
+                    choice_n = int(choice_count) if choice_count is not None else batch_n
+                    if choice_n:
+                        next_kl_sum = kl_sum + float(anchor_kl.detach()) * choice_n
+                        if sgd_steps and next_kl_sum / (seen_samples + choice_n) > train.kl_limit:
+                            kl_early_stopped = True
+                            if epoch == 0:
+                                one_epoch_steps += sum(1 for _ in batches)
+                            break
+                        kl_sum = next_kl_sum
+                        seen_samples += choice_n
                 actions = data(rollout.actions)
                 objective = None
                 if rollout.search_targets is None:
                     objective = surrogates.objective(cfg, current, actions, data(rollout.logp), data(rollout.advantage))
-                    policy_loss = objective.loss.mean()
+                    policy_loss = mean_choice(objective.loss)
                 else:
                     examples = [rollout.search_targets.get(key) for key in zip(times[mask], seats[mask])]
                     policy_loss = cfg.search_policy_weight * search_cross_entropy(current, examples)
@@ -642,7 +787,7 @@ class Trainer:
                 if refs and cfg.magnet_mode.startswith("emagnet_"):
                     with torch.set_grad_enabled(cfg.magnet_mode == "emagnet_rev" and alpha != 0):
                         ema_kl = chain_kl(current, refs[0])
-                magnet_loss = magnets.loss(magnet_cfg, current, refs, alpha, reverse_kl=ema_kl)
+                magnet_loss = magnets.loss(magnet_cfg, current, refs, alpha, reverse_kl=ema_kl, mask=choice_w)
                 entropy, shares = current.entropy(detach_weights=cfg.exploration == "entropy_barrier")
                 loss = policy_loss + train.value_weight * value_loss + magnet_loss
                 if train.anchor_beta > 0:
@@ -664,11 +809,15 @@ class Trainer:
                     loss = loss + train.auxiliary_weight * aux_loss
                 if prior is not None:
                     loss = loss + prior(self.net, current, old_tree, **prior_kwargs)
-                self.optimizer.zero_grad(set_to_none=True)
+                for optimizer in self.optimizers:
+                    optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                grad = torch.nn.utils.clip_grad_norm_(self.optimizer.param_groups[0]["params"], train.grad_clip,
+                grad = torch.nn.utils.clip_grad_norm_(self.net.parameters(), train.grad_clip,
                                                       error_if_nonfinite=True)
-                self.optimizer.step()
+                if self.critic_optimizer is not None:
+                    torch.nn.utils.clip_grad_norm_(self.critic.parameters(), train.grad_clip, error_if_nonfinite=True)
+                for optimizer in self.optimizers:
+                    optimizer.step()
                 self.grad_steps += 1
                 sgd_steps += 1
                 self.magnet.advance(self.net, "step")
@@ -685,40 +834,63 @@ class Trainer:
                         values["priv_value_bce"] = priv_value_loss
                     if aux_loss is not None:
                         values["aux_loss"] = aux_loss
+                        values.update(getattr(adapter, "last_aux_metrics", {}))
                     if q_loss is not None:
                         values.update(command_value_loss=q_loss, cf_regret_loss=cf_loss)
                     if ema_kl is not None:
-                        values["emagnet_kl"] = sum(ema_kl).mean()
-                    values.update({f"entropy_{head}": ent.mean() for head, ent in zip(adapter.head_names, entropy)})
+                        values["emagnet_kl"] = mean_choice(sum(ema_kl))
+                        values.update({f"emagnet_kl_{head}": mean_choice(kl)
+                                       for head, kl in zip(adapter.head_names, ema_kl, strict=True)})
+                    for head, ent, share in zip(adapter.head_names, entropy, shares, strict=True):
+                        values[f"entropy_{head}"] = ent.mean()
+                        values[f"cond_entropy_{head}"] = ent.mean() / share.mean().clamp_min(1e-6)
+                    if hasattr(adapter, "extra_metrics"):
+                        # A recurrent hook receives the original public sequence and the selected tree/actions.
+                        values.update(adapter.extra_metrics(current, public, actions))
                     if objective is not None:
                         idle = adapter.idle(actions)
-                        values.update(clip_fraction=objective.clipped.float().mean(),
+                        active_action = ~idle
+                        if valid is not None:
+                            idle = idle & valid
+                            active_action = active_action & valid
+                        values.update(clip_fraction=mean_choice(objective.clipped.float()),
                                       clip_idle=(objective.clipped & idle).sum(),
-                                      clip_active=(objective.clipped & ~idle).sum(), idle_count=idle.sum())
+                                      clip_active=(objective.clipped & active_action).sum(), idle_count=idle.sum())
+                    if choice_count is not None:
+                        values["choice_count"] = choice_count
                     minibatch_sizes.append(batch_n)
+                    minibatch_fields.append(tuple(values))
                     minibatch_metrics.append(torch.stack(tuple(values.values())))
             if kl_early_stopped:
                 break
         self.update += 1
         self.magnet.advance(self.net, "update")
+        self._refresh_stream()
         # Transfer diagnostics once. Preserve minibatch order, Python-double summation
         # and the separate denominators for idle and active clipping statistics.
         totals = defaultdict(lambda: [0.0, 0])
-        measurements = torch.stack(minibatch_metrics).cpu().tolist()
-        for count, row in zip(minibatch_sizes, measurements):
-            measured = dict(zip(values, row))
+        measurements = iter(torch.cat(minibatch_metrics).cpu().tolist())
+        for count, fields in zip(minibatch_sizes, minibatch_fields, strict=True):
+            measured = {name: next(measurements) for name in fields}
             idle_count = int(measured.pop("idle_count", 0))
+            choice_n = int(measured.pop("choice_count", count))
             for name, value in measured.items():
                 if name == "clip_idle":
                     weight, contribution = idle_count, value
                 elif name == "clip_active":
-                    weight, contribution = count - idle_count, value
+                    weight, contribution = choice_n - idle_count, value
+                elif name == "clip_fraction":
+                    weight, contribution = choice_n, value * choice_n
                 else:
-                    weight, contribution = count, value * count
-                if weight:
+                    weighted = name in {"policy_loss", "anchor_kl", "magnet_loss"} or name.startswith("emagnet_kl")
+                    weight = (choice_n or count) if weighted else count
+                    contribution = value * weight
+                if weight and not math.isnan(value):
                     totals[name][0] += contribution
                     totals[name][1] += weight
         result = {key: value / weight for key, (value, weight) in totals.items()}
+        if mask_unselectable:
+            result.setdefault("clip_fraction", 0.0)
         result["policy_entropy"] = sum(result[f"entropy_{head}"] for head in adapter.head_names)
         self.anchor_kl = result["anchor_kl"]
         allow_up = not (cfg.magnet_mode not in {"none", "uniform"} and self.update <= cfg.magnet_warmup)
@@ -736,8 +908,13 @@ class Trainer:
                           if not adapter.fixed_episode_batch
                           else int(((~np.maximum.accumulate(rollout.done, axis=0)) | rollout.done).sum()) // 2)
         extra = dict(update=self.update, lr=base_lr, lr_factor=self.lr.factor, magnet_alpha=alpha, sgd_steps=sgd_steps,
+                     sgd_completion=float(sgd_steps / max(1, train.epochs * max(1, one_epoch_steps))),
                      sample_seconds=sample_s, train_seconds=train_s,
                      env_steps_per_sec=live_env_steps / total_s)
+        if train.shape_weight > 0:
+            extra["shape_weight_eff"] = float(shape_w)
+        if hasattr(adapter, "schedule_metrics"):
+            extra.update(adapter.schedule_metrics(self.net, self.update - 1))
         if train.kl_limit > 0:
             extra["kl_early_stopped"] = float(kl_early_stopped)
         if self.device.type == "cuda":
@@ -748,7 +925,10 @@ class Trainer:
         return dict(scope=self.scope, seed=self.seed, update=self.update, grad_steps=self.grad_steps, policy=self.policy(),
                     network=cpu_state(self.net.state_dict()),
                     critic=cpu_state(self.critic.state_dict()) if self.critic is not None else None,
-                    optimizer=cpu_state(self.optimizer.state_dict()), magnet=self.magnet.state_dict(),
+                    optimizer=cpu_state(self.optimizer.state_dict()),
+                    critic_optimizer=(cpu_state(self.critic_optimizer.state_dict())
+                                      if self.critic_optimizer is not None else None),
+                    magnet=self.magnet.state_dict(),
                     rng=self.rng.bit_generator.state, generator=self.generator.get_state(),
                     lr=self.lr.factor, anchor_kl=self.anchor_kl)
 
@@ -758,10 +938,21 @@ class Trainer:
         self.net.load_state_dict(payload["network"])
         if self.critic is not None:
             self.critic.load_state_dict(payload["critic"])
-        self.optimizer.load_state_dict(payload["optimizer"])
+        if self.critic_optimizer is None:
+            self.optimizer.load_state_dict(payload["optimizer"])
+        else:
+            # Joint-optimizer checkpoints retain model and schedule state.
+            groups = payload["optimizer"]["param_groups"]
+            actor_n = len(self.optimizer.param_groups[0]["params"])
+            critic_n = len(self.critic_optimizer.param_groups[0]["params"])
+            joint = len(groups) == 1 and len(groups[0]["params"]) == actor_n + critic_n
+            if not joint and payload.get("critic_optimizer") is not None:
+                self.optimizer.load_state_dict(payload["optimizer"])
+                self.critic_optimizer.load_state_dict(payload["critic_optimizer"])
         self.magnet.restore(payload["magnet"])
         self.rng.bit_generator.state = payload["rng"]
         self.generator.set_state(payload["generator"])
         self.update = payload["update"]
         self.grad_steps = payload.get("grad_steps", 0)
         self.lr.factor, self.anchor_kl = payload["lr"], payload["anchor_kl"]
+        self._refresh_stream()

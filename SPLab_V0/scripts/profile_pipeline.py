@@ -121,7 +121,8 @@ def probes(trainer, clock, steps, detailed):
 
             def actor(fn):
                 def call(model, *args, **kwargs):
-                    with clock.scope("actor_infer" if model is trainer.net else "opponent_infer"):
+                    is_learner = model is trainer.net or model is trainer._rollout_learner
+                    with clock.scope("actor_infer" if is_learner else "opponent_infer"):
                         return fn(model, *args, **kwargs)
                 return call
             install(adapter, "act", actor)
