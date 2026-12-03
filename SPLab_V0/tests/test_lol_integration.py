@@ -22,6 +22,24 @@ def config(device):
     return replace(base, run=replace(base.run, device=device)).validate()
 
 
+def test_native_compact_observation_equals_full_prefix():
+    from splab.games.lol.arena import AATROX_ENTITY_LIMIT, Batch, Cmd, load_champion, trim_entities
+
+    arena = Batch(load_champion("aatrox"), 5, 731, 1)
+    orders = np.zeros((5, 2, 3), dtype=np.int32)
+    for _ in range(6):
+        public = arena.observe()
+        for observe in (arena.observe, arena.observe_privileged):
+            expected = trim_entities(observe(), AATROX_ENTITY_LIMIT)
+            compact = observe(AATROX_ENTITY_LIMIT)
+            for name in expected:
+                np.testing.assert_array_equal(compact[name], expected[name])
+        orders[..., 0] = np.where(public["legal_cmd"][..., Cmd.W], Cmd.W, Cmd.MOVE)
+        arena.advance(orders)
+    with pytest.raises(ValueError, match="capacity"):
+        arena.observe(0)
+
+
 def test_lol_native_policy_and_paired_tournament(tmp_path):
     previously_loaded = set(sys.modules)
     cfg = config("cpu")
