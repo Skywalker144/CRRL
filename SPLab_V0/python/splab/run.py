@@ -44,12 +44,22 @@ def complete(state: dict, updates: int | None, hours: float | None) -> bool:
             or (hours is not None and state["elapsed"] >= hours * 3600))
 
 
+OBSERVATION_RUN_FIELDS = frozenset({
+    "device", "updates", "max_hours", "snapshot_every", "eval_every", "auto_plot", "max_snapshots",
+})
+
+
+def _training_config(payload: dict) -> dict:
+    run_cfg = {k: v for k, v in payload.get("run", {}).items() if k not in OBSERVATION_RUN_FIELDS}
+    return {**payload, "run": run_cfg}
+
+
 def saved_state(output: Path, config: Config):
     name = "p2sro.json" if config.selfplay.league_mode == "p2sro" else "state.json"
     path = output / name
     if not path.exists():
         return None
-    if read_json(output / "config.json") != config.serializable():
+    if _training_config(read_json(output / "config.json")) != _training_config(config.serializable()):
         raise ValueError(f"Effective configuration differs from the run at {output}")
     return read_json(path)
 
@@ -82,9 +92,13 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
         config_file = output / "config.json"
         if state is not None and (not resume or weights is not None):
             raise ValueError(f"{output} already has training state. Use --resume or a new output directory.")
+        if state is not None and config_file.is_file() and read_json(config_file) != config.serializable():
+            write_json(config_file, config.serializable())
         if state is None and config_file.is_file():
-            if not resume or read_json(config_file) != config.serializable():
+            if not resume or _training_config(read_json(config_file)) != _training_config(config.serializable()):
                 raise ValueError(f"Existing run initialization at {output} requires --resume with the same configuration")
+            if read_json(config_file) != config.serializable():
+                write_json(config_file, config.serializable())
         if state is None and config_file.exists():
             source = read_json(output / "initialization.json")
             if weights is not None and str(weights.resolve()) != source["weights"]:
@@ -184,11 +198,19 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
             last_evaluation = max((output / "evaluation").glob("update-*.json"), default=None)
         recovered_elo = False
         if resume and config.run.eval_every:
+            from .autoelo import checkpoints
             from .elo_tracker import backfill_elo_history
 
             def backfill():
                 nonlocal recovered_elo
-                recovered_elo = backfill_elo_history(trainer, output, state["update"])
+                interval = config.run.eval_every
+                if mode != "mixed_league":
+                    for snap_u, _ in checkpoints(output):
+                        report_path = output / "evaluation" / f"update-{snap_u:08d}.json"
+                        if 0 < snap_u <= state["update"] and snap_u % interval == 0 and not report_path.exists():
+                            evaluate_trainer(trainer, output, {"update": snap_u}, {})
+                            recovered_elo = True
+                recovered_elo |= backfill_elo_history(trainer, output, state["update"])
 
             observation("elo backfill", backfill)
         observation("progress", lambda: report(deploy))
