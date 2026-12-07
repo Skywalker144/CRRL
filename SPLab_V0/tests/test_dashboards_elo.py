@@ -267,3 +267,24 @@ def test_native_lol_resume_backfills_and_renders(tmp_path, monkeypatch):
     assert report["updates"] == [0, 1, 2] and len(report["matches"]) == 3
     assert all(result["games"] == 2 for result in report["matches"].values())
     assert (output / "plots" / "evaluation.png").is_file()
+    assert (output / "evaluation" / "update-00000001.json").is_file()
+    assert (output / "evaluation" / "update-00000002.json").is_file()
+
+
+def test_saved_state_allows_observation_cadence_but_guards_semantics(tmp_path):
+    from dataclasses import replace
+    from splab.profiles import load_profile
+    from splab.run import saved_state
+
+    cfg, _ = load_profile("configs/cr_xbow_v4_cont")
+    silent = replace(cfg, run=replace(cfg.run, snapshot_every=100, eval_every=0, auto_plot=False))
+    write_json(tmp_path / "config.json", silent.serializable())
+    write_json(tmp_path / "state.json", {"update": 925})
+    assert saved_state(tmp_path, cfg)["update"] == 925
+    for bad in (
+        replace(cfg, run=replace(cfg.run, seed=cfg.run.seed + 1)),
+        replace(cfg, run=replace(cfg.run, eval_pairs=cfg.run.eval_pairs + 8)),
+        replace(cfg, train=replace(cfg.train, lr=cfg.train.lr * 2)),
+    ):
+        with pytest.raises(ValueError, match="configuration differs"):
+            saved_state(tmp_path, bad)
