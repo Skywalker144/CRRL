@@ -41,7 +41,11 @@ def arena_identity(arena):
 
 def make_model(config, vocab, scalars):
     n = config.network
-    return BattleNet(vocab, scalars, n.width, n.layers, n.heads, len(FIELDS),
+    cls = BattleNet
+    if n.arch != "battlenet":
+        from .architectures import ARCHITECTURES
+        cls = ARCHITECTURES[n.arch]
+    return cls(vocab, scalars, n.width, n.layers, n.heads, len(FIELDS),
                      game_prior=config.selfplay.prior_mode == "game_default", auxiliary=n.auxiliary,
                      wait_reference=0.94 if config.selfplay.prior_decay_updates else 0.93)
 
@@ -139,7 +143,7 @@ class Adapter:
         legal = F.pad(mask.any(-1), (1, 0), value=True)
         return ActionTree.from_logits(cmd, legal,
                                       Head(F.pad(pos, (0, 0, 1, 0)), F.pad(mask.any(-1), (1, 0)),
-                                           F.pad(mask, (0, 0, 1, 0))))
+                                           F.pad(mask, (0, 0, 1, 0)), inactive_prefix=1))
 
     def act(self, model, obs, state, generator, temperature=1.0):
         if self.config.train.cuda_graph and self._use_graphs and self.device.type == "cuda" and temperature == 1.0:

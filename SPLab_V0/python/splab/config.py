@@ -33,6 +33,7 @@ class Network:
     heads: int = 8
     privileged_critic: bool = True
     auxiliary: bool = True
+    arch: str = field(default="battlenet", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -169,6 +170,8 @@ FILES = dict(zip(PARTS, ("env.cfg", "net.cfg", "selfplay.cfg", "train.cfg", "run
 SCHEDULES = {"constant", "cosine", "power_law", "piecewise_hold_cosine"}
 EMA_INTERVALS = {"step", "update"}
 CR_SLOT_KL_INITIAL = 0.025
+CR_ATTENTION_ARCHES = {"battlenet_v2", "battlenet_v3", "kata_hybrid"}
+CR_ARCHES = {"battlenet", "battlenet_v4", "kata_nbt_conv"} | CR_ATTENTION_ARCHES
 SURROGATES = {"ppo", "ripo", "ripo_factored", "neurd"}
 MAGNETS = {"none", "uniform", "emagnet_rev", "emagnet_fwd", "window_rev",
            "window_fwd", "mix_rev", "rnad"}
@@ -275,6 +278,8 @@ class Config:
                 require(all(not isinstance(v, float) or math.isfinite(v) for v in values),
                         f"{raw.name} must be finite")
         require(e.game in GAMES, f"environment.game must be one of {GAMES}")
+        require(n.arch in CR_ARCHES, f"network.arch must be one of {sorted(CR_ARCHES)}")
+        require(e.game == "cr" or n.arch == "battlenet", "network.arch overrides require CR")
         require(e.timeout_value == -1 or 0 <= e.timeout_value <= 1, "timeout_value must be -1 or in [0, 1]")
         require(0 <= e.kill_time_bonus < 1, "kill_time_bonus must be in [0, 1)")
         require(e.game == "lol" or e.timeout_value == -1 and e.kill_time_bonus == 0,
@@ -309,7 +314,10 @@ class Config:
             require(e.pool == "full112" or e.deck == "random" and e.pool == "classic32",
                     "CR pool can select classic32 for random decks or use full112")
             require(e.limit is None, "CR uses the engine's match duration")
-            require(n.heads >= 1 and n.width % n.heads == 0, "CR width must be divisible by heads")
+            if n.arch != "kata_nbt_conv":
+                require(n.heads >= 1 and n.width % n.heads == 0, "CR width must be divisible by heads")
+            if n.arch in CR_ATTENTION_ARCHES:
+                require(n.width // n.heads % 2 == 0, "CR rotary attention requires an even head width")
             require(not n.privileged_critic, "CR BattleNet uses a public critic")
         require(min(e.games, e.threads, n.width, n.layers) >= 1, "Invalid environment or network size")
         require(s.search_mode in {"none", "sm_mcts"}, "Unknown search_mode")
