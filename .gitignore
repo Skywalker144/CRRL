@@ -12,7 +12,6 @@ __pycache__/
 
 # Local config overrides & staging dirs
 *.cfg.local
-.new_version.*/
 
 # Experiment data, runs, checkpoints & logs
 **/data/
