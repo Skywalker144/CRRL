@@ -207,7 +207,8 @@ def test_cr_actor_packet_replaces_padded_rows_and_history_tail():
 
 
 @pytest.mark.gpu
-def test_frozen_policy_cache_preserves_float32_and_sample_order():
+@pytest.mark.parametrize("inactive_prefix", (0, 1))
+def test_frozen_policy_cache_preserves_float32_and_sample_order(inactive_prefix):
     from splab.core.action_space import ActionTree, Head
     from splab.core.frozen_cache import FrozenPolicyCache
 
@@ -215,14 +216,19 @@ def test_frozen_policy_cache_preserves_float32_and_sample_order():
     rows = torch.arange(4, device=device)
     cmd = torch.stack((-rows * 0.00013, rows * 0.0213), -1)
     legal = torch.ones_like(cmd, dtype=torch.bool)
+    active = legal.clone()
+    active[:, :inactive_prefix] = False
     mask = legal[..., None].expand(4, 2, 3).clone()
     mask[::2, :, -1] = False
     tree = ActionTree.from_logits(cmd, legal, Head(cmd[..., None] * rows[:, None, None] +
-                                                 torch.arange(3, device=device), legal, mask))
+                                                 torch.arange(3, device=device), active, mask,
+                                                 inactive_prefix=inactive_prefix))
     cache = FrozenPolicyCache(np.ones((1, 4), dtype=bool), 2, device)
     for selection in ([2, 0], [3, 1]):
         cache.add((0, selection), (tree.at(selection),))
     cache.flush()
+    assert cache.storage[0][1].shape == (4, 2 - inactive_prefix, 3)
+    assert cache.storage[0][1].dtype == np.float32
     selection = [1, 2]
     expected = tree.at(selection)
     actual, = cache.read((0, selection), expected)
