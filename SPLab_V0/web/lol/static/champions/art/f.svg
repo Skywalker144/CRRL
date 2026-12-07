@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <defs>
-    <radialGradient id="a"><stop stop-color="#f2c46c" stop-opacity=".54"/><stop offset="1" stop-color="#10121b"/></radialGradient>
-    <linearGradient id="b" x2=".7" y2="1"><stop stop-color="#ffedbf"/><stop offset="1" stop-color="#f2c46c"/></linearGradient>
-  </defs>
-  <path fill="url(#a)" d="M0 0h64v64H0z"/>
-  <path d="M32 3 61 32 32 61 3 32Z" fill="none" stroke="#f2c46c" opacity=".25"/>
-  <path d="M30 8 35 24 52 18 45 32 57 39 39 39 31 56 27 42 10 48 17 35 7 28 23 29Z" fill="#f2c46c" fill-opacity=".24" stroke="url(#b)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>
