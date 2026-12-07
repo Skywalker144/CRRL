@@ -6,7 +6,7 @@ Inactive heads are deterministic at index zero. All computations use FP32
 (or FP64 for FP64 inputs), including under mixed precision.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import torch
@@ -60,6 +60,8 @@ class Head:
     active: Tensor
     legal: Tensor | None = None
     parent: int | None = None
+    # Leading command rows that are inactive for every observation.
+    inactive_prefix: int = 0
 
 
 @dataclass(frozen=True)
@@ -77,23 +79,24 @@ class ActionTree:
             active = head.active & legal
             rows = active.unsqueeze(-1) if head.parent is None else active[..., None, None]
             mask = torch.broadcast_tensors(rows, head.logits)[0] if head.legal is None else rows & head.legal
-            normalized.append(Head(masked_logs(head.logits, mask), active, mask, head.parent))
+            normalized.append(replace(head, logits=masked_logs(head.logits, mask), active=active, legal=mask))
         return cls(masked_logs(cmd, legal), legal, tuple(normalized))
 
     def at(self, index) -> "ActionTree":
         return ActionTree(self.cmd[index], self.legal[index], tuple(
-            Head(h.logits[index], h.active[index], None if h.legal is None else h.legal[index], h.parent)
+            replace(h, logits=h.logits[index], active=h.active[index],
+                    legal=None if h.legal is None else h.legal[index])
             for h in self.heads
         ))
 
     def detach(self) -> "ActionTree":
         return ActionTree(self.cmd.detach(), self.legal, tuple(
-            Head(h.logits.detach(), h.active, h.legal, h.parent) for h in self.heads
+            replace(h, logits=h.logits.detach()) for h in self.heads
         ))
 
     def uniforms(self) -> "ActionTree":
         return ActionTree.from_logits(torch.zeros_like(self.cmd), self.legal, *(
-            Head(torch.zeros_like(h.logits), h.active, h.legal, h.parent) for h in self.heads
+            replace(h, logits=torch.zeros_like(h.logits)) for h in self.heads
         ))
 
     def selected(self, action: Tensor, *, centered: bool = False) -> tuple[Tensor, Tensor]:
