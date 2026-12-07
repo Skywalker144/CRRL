@@ -70,7 +70,65 @@ class SpatialBlock(nn.Sequential):
         )
 
 
-class BattleNet(nn.Module):
+def command_logs(wait, slot, legal, n, wait_reference, slot_floor):
+    command_mask = torch.cat((torch.ones_like(n, dtype=torch.bool), legal), -1)
+    if wait_reference is not None:
+        p_wait = wait_reference
+        raw_slot = masked_logs(slot, legal).masked_fill(~legal, 0.0)
+        # Preserve the slot KL gradient at tiny legal probabilities when the floor reaches zero.
+        log_slot_mass = torch.logaddexp(raw_slot + torch.log1p(-n * slot_floor), slot_floor.log())
+        gate = wait + math.log(p_wait / (1 - p_wait))
+        play = F.logsigmoid(-gate) + log_slot_mass
+        cmd = torch.cat((F.logsigmoid(gate), play), 1)
+    else:
+        cmd = torch.cat((wait, slot), 1)
+    return masked_logs(cmd, command_mask)
+
+
+class PublicFeatures:
+    def register_entity_scale(self):
+        self.register_buffer(
+            "entity_scale",
+            torch.tensor(
+                [
+                    4,
+                    2,
+                    18000,
+                    32000,
+                    1500,
+                    1500,
+                    6000,
+                    6000,
+                    4096,
+                    2000,
+                    18000,
+                    32000,
+                    16,
+                    2000,
+                    2000,
+                    18000,
+                    32000,
+                    5000,
+                ]
+            ).float(),
+        )
+
+    def embed(self, ids, entity=False):
+        features = self.entity_static if entity else self.card_static
+        return torch.cat((self.word(ids), features[ids]), -1)
+
+    def entity_features(self, e):
+        flag_value = e[..., 9].long()
+        flags = (flag_value[..., None] >> self.flag_bits) & 1
+        continuous = (e[..., 1:] / self.entity_scale).clamp(-4, 4)
+        max_hp = e[..., 8].clamp_min(1)
+        extras = tuple((e[..., i] / max_hp).clamp(0, 1)[..., None] for i in (7, 15))
+        return torch.cat(
+            (self.embed(e[..., 0].long(), entity=True), continuous, *extras, flags.float()), -1
+        )
+
+
+class BattleNet(PublicFeatures, nn.Module):
     def __init__(self, vocab, scalars, width, layers, heads, static_dim, *,
                  game_prior=False, auxiliary=True, wait_reference=0.93):
         super().__init__()
@@ -129,36 +187,8 @@ class BattleNet(nn.Module):
             self.future_spatial = nn.Conv2d(64, 6, 1)
         x, y = torch.meshgrid(torch.linspace(-1, 1, 18), torch.linspace(-1, 1, 32), indexing="xy")
         self.register_buffer("coords", torch.stack([x, y]))
-        self.register_buffer(
-            "entity_scale",
-            torch.tensor(
-                [
-                    4,
-                    2,
-                    18000,
-                    32000,
-                    1500,
-                    1500,
-                    6000,
-                    6000,
-                    4096,
-                    2000,
-                    18000,
-                    32000,
-                    16,
-                    2000,
-                    2000,
-                    18000,
-                    32000,
-                    5000,
-                ]
-            ).float(),
-        )
+        self.register_entity_scale()
         self.register_buffer("bits", torch.arange(8))
-
-    def embed(self, ids, entity=False):
-        features = self.entity_static if entity else self.card_static
-        return torch.cat((self.word(ids), features[ids]), -1)
 
     def history(self, z, count, tick):
         b, _, n, _ = z.shape
@@ -221,16 +251,6 @@ class BattleNet(nn.Module):
             residual = conv(keys)
             keys = keys + residual
         return self.spatial_projection(keys)
-
-    def entity_features(self, e):
-        flag_value = e[..., 9].long()
-        flags = (flag_value[..., None] >> self.flag_bits) & 1
-        continuous = (e[..., 1:] / self.entity_scale).clamp(-4, 4)
-        max_hp = e[..., 8].clamp_min(1)
-        extras = tuple((e[..., i] / max_hp).clamp(0, 1)[..., None] for i in (7, 15))
-        return torch.cat(
-            (self.embed(e[..., 0].long(), entity=True), continuous, *extras, flags.float()), -1
-        )
 
     def forward(self, z, with_aux=False, with_shape=False, with_command_features=False):
         e = z["ent"].float()
@@ -303,18 +323,7 @@ class BattleNet(nn.Module):
         pooled_max = torch.where(n > 0, pooled_max, 0.0)
         wait = self.command(torch.cat((meta, pooled_mean, pooled_max), 1)).float()
         slot = self.slot_command(slots).squeeze(-1).float()
-        command_mask = torch.cat((torch.ones_like(n, dtype=torch.bool), legal), -1)
-        if self.game_prior:
-            p_wait = self.wait_reference
-            raw_slot = masked_logs(slot, legal).masked_fill(~legal, 0.0)
-            # Preserve the slot KL gradient at tiny legal probabilities when the floor reaches zero.
-            log_slot_mass = torch.logaddexp(raw_slot + torch.log1p(-n * self.slot_floor), self.slot_floor.log())
-            gate = wait + math.log(p_wait / (1 - p_wait))
-            play = F.logsigmoid(-gate) + log_slot_mass
-            cmd = torch.cat((F.logsigmoid(gate), play), 1)
-        else:
-            cmd = torch.cat((wait, slot), 1)
-        cmd = masked_logs(cmd, command_mask)
+        cmd = command_logs(wait, slot, legal, n, self.wait_reference, self.slot_floor)
         pos = masked_logs(pos, mask)
         outputs = (cmd, pos, self.value(meta).squeeze(1).float(), mask)
         if with_aux and self.auxiliary:
