@@ -1,0 +1,46 @@
+"""Game-independent exploration losses. Game priors are gated by the adapter."""
+
+import torch
+from torch import Tensor
+from torch.nn import functional as F
+
+from .action_space import ActionTree, chosen
+
+
+def cap_wait_penalty(log_wait: Tensor, exposure: Tensor, cost_per_second: float) -> Tensor:
+    # 0.25 is the fixed win-probability scale used to express the cost in policy units.
+    return (cost_per_second / 0.25) * exposure * log_wait.exp()
+
+
+def counterfactual_regret(tree: ActionTree, q: Tensor, beta: float, *, mask: Tensor | None = None) -> Tensor:
+    """Positive all-command regret on [learner decisions, commands]."""
+    logs = tree.cmd.masked_fill(~tree.legal, 0)
+    with torch.no_grad():
+        advantage = q - (tree.cmd.exp() * q).sum(-1, keepdim=True)
+        centered = logs - logs.sum(-1, keepdim=True) / tree.legal.sum(-1, keepdim=True)
+        regret = advantage.clamp_min(0).masked_fill(~tree.legal | (centered >= beta), 0)
+    loss = -(regret * logs).sum(-1)
+    return loss.mean() if mask is None else (loss * mask).sum() / mask.sum().clamp_min(1)
+
+
+def command_value_loss(q: Tensor, legal: Tensor, command: Tensor, target: Tensor, value: Tensor) -> Tensor:
+    """Fit the observed command and shrink unsupported alternatives toward the state value."""
+    observed = F.smooth_l1_loss(chosen(q, command), target.detach(), beta=0.1)
+    other = legal.scatter(-1, command[:, None], False)
+    anchoring = ((q - value.detach()[:, None]).square() * other).sum(-1) / other.sum(-1).clamp_min(1)
+    return observed + 0.05 * anchoring.mean()
+
+
+def entropy_floor(entropy: tuple[Tensor, ...], alpha: float) -> Tensor:
+    return -alpha * sum(h.mean() for h in entropy)
+
+
+def entropy_barrier(entropy: tuple[Tensor, ...], shares: tuple[Tensor, ...],
+                    targets: tuple[float, ...], alpha: float) -> Tensor:
+    result = entropy[0].new_zeros(())
+    for weighted_entropy, share, target in zip(entropy, shares, targets, strict=True):
+        mass = share.mean().detach()
+        # Normalize by branch occupancy while holding that normalizer fixed.
+        conditional = weighted_entropy.mean() / mass.clamp_min(1e-12)
+        result = result + alpha * mass * torch.relu(target - conditional).square()
+    return result
