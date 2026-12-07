@@ -18,7 +18,7 @@ class FrozenPolicyCache:
         self.filling = True
 
     def add(self, index, policies):
-        logits = [(p.cmd, *(h.logits for h in p.heads)) for p in policies]
+        logits = [(p.cmd, *(h.logits[:, h.inactive_prefix:] for h in p.heads)) for p in policies]
         if self.storage is None:
             # Bound pageable host storage for unusually large rollouts or ensembles.
             size = self.rows * sum(v[0].numel() * v.element_size() for parts in logits for v in parts)
@@ -60,8 +60,12 @@ class FrozenPolicyCache:
             for array, buffer, view in zip(storage, buffers, views, strict=True):
                 np.take(array, ids, axis=0, out=view[:count], mode="clip")
                 values.append(buffer[:count].to(self.device, non_blocking=True))
-            policies.append(replace(layout, cmd=values[0], heads=tuple(
-                replace(head, logits=logits) for head, logits in zip(layout.heads, values[1:], strict=True)
-            )))
+            heads = []
+            for head, logits in zip(layout.heads, values[1:], strict=True):
+                if head.inactive_prefix:
+                    # The normalized dummy rows are deterministic for both policies.
+                    logits = torch.cat((head.logits[:, :head.inactive_prefix].detach(), logits), dim=1)
+                heads.append(replace(head, logits=logits))
+            policies.append(replace(layout, cmd=values[0], heads=tuple(heads)))
         self.event.record(torch.cuda.current_stream(self.device))
         return policies
