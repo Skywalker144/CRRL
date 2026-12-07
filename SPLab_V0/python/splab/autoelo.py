@@ -1,26 +1,30 @@
 """Cross-arm Elo timeline and independent final cross-play."""
 
 from itertools import combinations
+import math
 from pathlib import Path
 
 from .profiles import profile_path, read_sections
 from .provenance import lease, read_json, write_json, write_text
 
 OPTIONS = dict(pairs=int, seed=int, stride=int, neighbors=int, final_cross=bool,
-               temperature=float, prd_exploration_gamma=float, prior_games=float)
+               temperature=float, prd_exploration_gamma=float, prior_games=float, match_by=str)
 
 
 def load_evaluation(path):
-    import math
     source = profile_path(path, "eval.cfg")
     sections, _ = read_sections(source, {"evaluation": OPTIONS})
     opts = dict(pairs=8, seed=7301, stride=1, neighbors=1, final_cross=True,
                 temperature=1.0, prd_exploration_gamma=0.4, prior_games=2.0)
     opts.update(sections["evaluation"])
-    if (not all(math.isfinite(v) for v in opts.values()) or opts["pairs"] < 1 or opts["seed"] < 0
+    if (opts.get("match_by", "update") not in {"update", "elapsed"}
+            or not all(math.isfinite(v) for k, v in opts.items() if k != "match_by")
+            or opts["pairs"] < 1 or opts["seed"] < 0
             or opts["stride"] < 1 or opts["neighbors"] < 0 or opts["temperature"] < 0
             or not 0 <= opts["prd_exploration_gamma"] <= 1 or opts["prior_games"] <= 0):
         raise ValueError(f"Invalid evaluation settings in {source}")
+    if opts.get("match_by") == "update":
+        del opts["match_by"]
     return dict(opts, config=str(source))
 
 
@@ -47,9 +51,20 @@ def elapsed_by_update(run_dir):
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if "update" in row and isinstance(row.get("elapsed"), (int, float)):
-            times[int(row["update"])] = float(row["elapsed"])
+        elapsed = row.get("elapsed")
+        if "update" in row and isinstance(elapsed, (int, float)) and math.isfinite(elapsed) and elapsed >= 0:
+            times[int(row["update"])] = float(elapsed)
     return times
+
+
+def _nearest(entries, name, candidates, timed):
+    entry = entries[name]
+    elapsed = entry["elapsed"]
+    if timed and elapsed is not None:
+        with_time = [key for key in candidates if entries[key]["elapsed"] is not None]
+        if with_time:
+            return min(with_time, key=lambda key: (abs(entries[key]["elapsed"] - elapsed), entries[key]["update"]))
+    return min(candidates, key=lambda key: (abs(entries[key]["update"] - entry["update"]), entries[key]["update"]))
 
 
 def selection(plan, settings):
@@ -80,13 +95,12 @@ def selection(plan, settings):
             for right in history[i + 1:i + 1 + settings["neighbors"]]:
                 connect(left, right)
     finals = [history[-1] for history in histories.values()]
+    timed = settings.get("match_by", "update") == "elapsed"
     for left, right in combinations(histories.values(), 2):
         for a in left:
-            b = min(right, key=lambda name: (abs(entries[a]["update"] - entries[name]["update"]), entries[name]["update"]))
-            connect(a, b)
+            connect(a, _nearest(entries, a, right, timed))
         for b in right:
-            a = min(left, key=lambda name: (abs(entries[b]["update"] - entries[name]["update"]), entries[name]["update"]))
-            connect(a, b)
+            connect(_nearest(entries, b, left, timed), b)
     if settings["final_cross"]:
         for left, right in combinations(finals, 2):
             connect(left, right)
