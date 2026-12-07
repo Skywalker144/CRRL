@@ -15,7 +15,9 @@ CR paired matches use eager inference. A trainer's captured rollout actors stay 
 
 Bradley–Terry Elo fits counts from the paired games and centers the fitted ratings at 1000. Each pair has a symmetric pseudocount prior. Population payoffs are win scores minus 0.5. Symmetric rates are complementary with a 0.5 diagonal. Projected replicator dynamics time-averages simplex iterates with a configured exploration floor. The HiGHS linear program minimizes the highest payoff available to a pure best response. Reports show the maximum exploit and the symmetric duality gap, which must be smaller than `1e-7` for the exact solve.
 
-AutoElo connects nearby snapshots within arms and snapshots at similar update numbers across arms. It fits one rating scale across that graph. The optional final round robin provides a complete matrix for the population solvers. Results and graphs appear under `autoelo/` next to `PROGRESS.md` and `REPORT.md`. The experiment's matches read only published checkpoints.
+AutoElo connects nearby snapshots within arms and finds a nearest snapshot in each other arm for every checkpoint. In `eval.cfg`, `match_by = update` is the default. With `match_by = elapsed`, it searches the checkpoints with recorded wall-clock times if the source checkpoint has a time. It uses update numbers when the source or the entire target arm lacks times. Ties favor the earlier update. One Bradley–Terry fit gives the graph a common rating scale. The optional final round robin provides a complete matrix for the population solvers.
+
+The experiment reads only published checkpoints. Under `autoelo/`, `plots/elo.png` shows Elo by update and by training hours when elapsed times are available. With final cross-play, `results.json` includes the final win matrix and `plots/population.png` visualizes it.
 
 ## Per-run dashboards
 
