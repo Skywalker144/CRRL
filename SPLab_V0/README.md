@@ -62,7 +62,7 @@ The optional full-state LoL search research profile has its own entry point at `
 | Play paired matches or compare experiment arms | [Evaluation](docs/evaluation.md) | [Match and tournament](python/splab/evaluation.py), [AutoElo](python/splab/autoelo.py) |
 | Change LoL engine rules, roster or workbench | [LoL](docs/lol.md) | [Arena](cpp/lol_arena/), [specs](spec/), [adapter](python/splab/games/lol/) |
 | Train or inspect an Aatrox top-lane match | [Top lane](docs/lol_toplane.md) | [Engine](cpp/lol_toplane/), [adapter](python/splab/games/lol_toplane/), [profile](configs/lol_toplane_1v1/) |
-| Change CR decks, runtime or browser play | [CR](docs/cr.md) | [Adapter](python/splab/games/cr/), [browser](web/cr/) |
+| Change CR decks, networks, runtime or browser play | [CR](docs/cr.md) | [Adapter](python/splab/games/cr/), [X-Bow architecture experiment](configs/exp_cr_v4_long/), [browser](web/cr/) |
 
 ## Verification
 
