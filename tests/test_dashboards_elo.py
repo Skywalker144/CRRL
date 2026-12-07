@@ -1,0 +1,306 @@
+"""Checkpoint evaluation and monitoring regression tests."""
+
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from splab import elo_tracker, evaluation
+from splab.config import SelfPlay
+from splab.core.league import OpponentPool
+from splab.games.base import MatchResult, Observation, PolicyOutput, Transition
+from splab.games.cr.parallel import OpeningPlan
+from splab.plotting import plot_run
+from splab.provenance import read_json, save, write_json
+from splab.run import evaluate_trainer
+
+
+def test_stratified_history():
+    prior = range(8)
+    assert elo_tracker.select_stratified_history(prior) == list(prior)
+    prior = list(range(0, 2000, 10))
+    selected = elo_tracker.select_stratified_history(prior)
+    assert selected == elo_tracker.select_stratified_history(prior)
+    assert selected == sorted(set(selected)) and len(selected) == 8
+    assert selected[0] == prior[0] and selected[-2:] == prior[-2:]
+    assert any(0 < update < 500 for update in selected)
+    assert any(500 < update < 1900 for update in selected)
+
+
+def snapshots(output, updates):
+    folder = output / "checkpoints"
+    folder.mkdir()
+    files = {u: folder / f"update-{u:08d}.pt" for u in updates}
+    for path in files.values():
+        path.touch()
+    return files
+
+
+def test_elo_backfill_and_sparse_nash(tmp_path, monkeypatch):
+    files = snapshots(tmp_path, [0, 1, 2, 4, 6, 8])
+    calls, matrices = [], []
+
+    def match(adapter, left, right, *, cache, **kwargs):
+        assert cache == tmp_path / "match-cache"
+        calls.append((left, right))
+        return MatchResult(0, 1, 3) if right == files[1] else MatchResult(3, 1, 0)
+
+    solve = elo_tracker.solve_symmetric_nash
+
+    def record_rates(rates):
+        matrices.append(rates.copy())
+        return solve(rates)
+
+    monkeypatch.setattr(elo_tracker, "match", match)
+    monkeypatch.setattr(elo_tracker, "solve_symmetric_nash", record_rates)
+    trainer = SimpleNamespace(adapter=object(), config=SimpleNamespace(run=SimpleNamespace(eval_every=2, eval_pairs=2)))
+    assert elo_tracker.update_elo_history(trainer, tmp_path, 4, {"update": 4})
+    assert elo_tracker.backfill_elo_history(trainer, tmp_path, committed_update=6)
+    assert not elo_tracker.backfill_elo_history(trainer, tmp_path, committed_update=6)
+    assert [files[u] for u in (4, 2, 6)] == list(dict.fromkeys(left for left, _ in calls))
+    assert len(calls) == 9
+    report = read_json(elo_tracker.history_path(tmp_path))
+    assert report["updates"] == [0, 1, 2, 4, 6]
+    assert report["elo_by_update"]["0"] == 1000.0
+    assert [entry["update"] for entry in report["timeline"]] == [0, 2, 4, 6]
+    assert report["matches"]["6:1"] == dict(wins=0, draws=1, losses=3, games=4)
+    latest = report["timeline"][-1]
+    assert latest["global_elo"] == report["elo_by_update"]["6"]
+    assert latest["hist_mean_score"] == pytest.approx((3 * 0.875 + 0.125) / 4)
+    assert latest["hist_min_score"] == pytest.approx(0.125)
+    assert latest["hardest_update"] == 1
+    assert latest["worst_response_adv"] == pytest.approx(0.375)
+    assert 0 <= latest["restricted_gap"] < 1e-7
+    rates = matrices[-1]
+    np.testing.assert_array_equal(np.diag(rates), np.full(5, 0.5))
+    np.testing.assert_array_equal(rates + rates.T, np.ones((5, 5)))
+    expected = 1 / (1 + 10 ** ((report["elo_by_update"]["1"] - 1000) / 400))
+    assert rates[0, 1] == pytest.approx(expected)
+    assert rates[4, 1] == 0.125
+
+
+def test_periodic_evaluation_reuses_matching_benchmark_path(tmp_path, monkeypatch):
+    files = snapshots(tmp_path, [0, 1, 2])
+    calls = []
+
+    def match(adapter, left, right, *, cache, **kwargs):
+        assert left == files[2]
+        assert cache == tmp_path / "match-cache"
+        calls.append(right)
+        return MatchResult(1, 1, 0)
+
+    monkeypatch.setattr(evaluation, "match", match)
+    monkeypatch.setattr(elo_tracker, "match", match)
+    trainer = SimpleNamespace(adapter=SimpleNamespace(bots=("Bot",)),
+                              config=SimpleNamespace(run=SimpleNamespace(eval_pairs=1)))
+    evaluate_trainer(trainer, tmp_path, {"update": 2}, {"Baseline": files[0].relative_to(tmp_path).as_posix()})
+    assert calls == ["bot:Bot", files[0], files[1]]
+    report = read_json(tmp_path / "evaluation" / "update-00000002.json")
+    assert report["Bot"] == dict(wins=1, draws=1, losses=0, score=0.75)
+    assert report["Baseline"]["checkpoint"] == files[0].relative_to(tmp_path).as_posix()
+
+
+def test_match_keeps_sampling_on_physical_seats_and_reuses_reverse_cache(tmp_path, monkeypatch):
+    draws = []
+
+    class Session:
+        def opening_fingerprint(self):
+            return b"same opening"
+
+        def observe(self):
+            return Observation({"seat": np.arange(2)}, {})
+
+        def step(self, actions):
+            score = .5 + .5 * (actions[0, 0] - actions[1, 0])
+            return Transition(np.array([True]), np.array([score]), np.zeros(2))
+
+        def close(self):
+            pass
+
+    def act(skill, obs, generator, temperature):
+        uniform = torch.rand(1, generator=generator)
+        draws.append((int(obs["seat"][0]), uniform.item()))
+        return PolicyOutput((uniform < skill).long().reshape(1, 1), None, None)
+
+    adapter = SimpleNamespace(device=torch.device("cpu"), head_names=("cmd",), max_steps=1,
+                              config=SimpleNamespace(environment=SimpleNamespace(deck="xbow")),
+                              evaluation_identity=lambda: {"runtime": 1}, act=act,
+                              session=lambda *args, **kwargs: Session(), drop_actors=lambda models: None)
+    monkeypatch.setattr(evaluation, "opening_plan", lambda *args: OpeningPlan((37,), (((), ()),)))
+    monkeypatch.setattr(evaluation, "load_entrant", lambda _, entrant: entrant["skill"])
+    left, right, original = (tmp_path / name for name in ("latest.pt", "other.pt", "original.pt"))
+    save(left, {"skill": 1.0})
+    save(right, {"skill": 0.0})
+    original.write_bytes(left.read_bytes())
+    cache = tmp_path / "cache"
+    digest = evaluation.digest_stream
+
+    def replace_while_hashing(stream):
+        result = digest(stream)
+        if stream.name == str(left):
+            save(left, {"skill": 0.0})
+        return result
+
+    monkeypatch.setattr(evaluation, "digest_stream", replace_while_hashing)
+    result = evaluation.match(adapter, left, right, pairs=1, seed=8, cache=cache)
+    assert result == MatchResult(2, 0, 0)
+    assert draws[:2] == draws[2:][::-1]
+    assert evaluation.match(adapter, right, original, pairs=1, seed=8, cache=cache) == result.reversed()
+    assert len(draws) == 4 and len(list(cache.glob("*.json"))) == 1
+    assert evaluation.match(adapter, left, right, pairs=1, seed=8, cache=cache) == MatchResult(0, 2, 0)
+    assert len(draws) == 8 and len(list(cache.glob("*.json"))) == 2
+
+
+def test_pool_summary_uses_smoothed_played_members(tmp_path):
+    pool = OpponentPool(SelfPlay(pfsp_ema_alpha=0.25), tmp_path)
+    pool.history = ["a.pt", "b.pt", "unplayed.pt"]
+    assert pool.summary() == {}
+    pool.record("a.pt", 1.0)
+    pool.record("a.pt", 0.5)
+    pool.record("b.pt", 0)
+    assert pool.summary() == pytest.approx(dict(pfsp_mean=(0.59375 + 0.375) / 2, pfsp_min=0.375))
+
+
+@pytest.mark.parametrize(("mode", "rich"), [("uniform_fsp", False), ("mixed_league", True)])
+def test_dashboard_suite(tmp_path, mode, rich):
+    metrics = dict(loss=0.61, value_bce=0.59, aux_loss=0.35, episodes=8, decisions=2048,
+                   sample_seconds=1.8, train_seconds=0.9, entropy_cmd=0.7, anchor_kl=0.02)
+    if rich:
+        metrics.update(actor_value_bce=0.59, emagnet_kl=0.1, emagnet_kl_cmd=0.05,
+                       cond_entropy_cmd=1.0, sgd_completion=0.75, pfsp_mean=0.6, pfsp_score=0.5)
+        from splab.games.cr.catalog import CLASSIC_DECKS
+        cards = CLASSIC_DECKS["xbow"]
+        metrics.update(phase="main", card_plays={name: i for i, name in enumerate(cards, 1)},
+                       norm_entropy_pos=0.9, aux_cycle_acc=0.8, aux_hand_acc=0.9, aux_elixir_mae=0.7,
+                       match_duration_s=178, draw_rate=0.07, elixir_at_play=7.2, active_wait=0.8,
+                       aux_hand_acc_rev4=0.95, aux_cycle_acc_rev8=0.98,
+                       cap_wait_paid_rate=0.2, cap_wait_loss=0.0001, ent_pos_spell=0.9)
+        metrics.update({f"card_ent_{name}": i / 8 for i, name in enumerate(cards, 1)})
+        write_json(elo_tracker.history_path(tmp_path), dict(timeline=[
+            dict(update=0, global_elo=1000.0),
+            dict(update=2, global_elo=1035.0, restricted_gap=0.0, worst_response_adv=0.1,
+                 hist_mean_score=0.51, hist_min_score=0.4, hardest_update=0),
+        ]))
+    update = dict(Bot=dict(wins=3, draws=2, losses=1, score=4 / 6),
+                  Initial=dict(wins=1, draws=0, losses=5, score=1 / 6, checkpoint="main/u00000000-id.pt"))
+    write_json(tmp_path / "evaluation" / "update-00000002.json", update)
+    write_json(tmp_path / "config.json", dict(environment=dict(deck="xbow"), selfplay=dict(league_mode=mode)))
+    (tmp_path / "metrics.jsonl").write_text("".join(json.dumps(dict(metrics, update=u)) + "\n" for u in range(1, 15)))
+    plot_run(tmp_path)
+    assert set(path.name for path in (tmp_path / "plots").glob("*.png")) == {
+        "evaluation.png", "training.png", "tactics.png", *({"league.png"} if mode == "mixed_league" else set()),
+    }
+    for path in (tmp_path / "plots").glob("*.png"):
+        assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_evaluation_only_dashboard(tmp_path):
+    write_json(elo_tracker.history_path(tmp_path), dict(timeline=[dict(update=0, global_elo=1000.0)]))
+    plot_run(tmp_path)
+    assert (tmp_path / "plots" / "evaluation.png").is_file()
+
+
+def test_league_bot_chart_labels_half_draw_score(tmp_path, monkeypatch):
+    from splab import plotting
+
+    write_json(tmp_path / "evaluation" / "update-00000001.json",
+               {"Bot": dict(wins=1, draws=2, losses=1, score=.5)})
+
+    def inspect_figure(path, render):
+        plt = plotting.pyplot()
+        fig = render(plt)
+        try:
+            title = fig.axes[0].get_title(loc="left")
+            assert "得分率" in title
+            np.testing.assert_array_equal(fig.axes[0].lines[0].get_ydata(), [.5])
+        finally:
+            plt.close(fig)
+
+    monkeypatch.setattr(plotting, "figure", inspect_figure)
+    plotting.plot_league(tmp_path, [{"update": 1}])
+
+
+
+
+def test_cr_monitoring_legal_entropy_schedule_and_play_counts():
+    from splab.games.cr.adapter import Adapter
+
+    adapter = Adapter.__new__(Adapter)
+    adapter.deck = ("Fireball", "Log", "Knight", "Tesla", "Xbow", "Archer", "Skeletons", "IceSpirits")
+    adapter._card_names = ("", *adapter.deck)
+    adapter._card_ids = {n: i for i, n in enumerate(adapter._card_names) if n}
+    adapter._card_family = np.array([-1, 2, 2, 0, 1, 1, 0, 0, 0])
+    adapter.config = SimpleNamespace(selfplay=SelfPlay(prior_mode="game_default", prior_decay_updates=10))
+    mask = torch.tensor([[[1, 1, 0], [1, 0, 0], [1, 1, 1], [0, 0, 0]]], dtype=torch.bool)
+    cards = np.array([[1, 2, 3, 4], [1, 2, 3, 4]])
+    tree = adapter.distribution(torch.zeros(1, 5), torch.zeros(1, 4, 3), mask)
+    measured = adapter.extra_metrics(tree, {"own_deck": torch.as_tensor(cards[:1]), "hand_to_deck": torch.arange(4)[None, :]}, None)
+    for name in ("norm_entropy_pos", "card_ent_Fireball", "card_ent_Knight", "ent_pos_spell", "ent_pos_troop"):
+        assert measured[name].numerator / measured[name].support == pytest.approx(1.0)
+    assert measured["card_ent_Log"].support == 0
+    model, ema = (SimpleNamespace(slot_floor=torch.zeros(())) for _ in range(2))
+    adapter.prepare_update(model, 5)
+    adapter.prepare_update(ema, 5)
+    assert adapter.schedule_metrics(model, 5) == pytest.approx(
+        dict(prior_cmd_alpha=0.0075, prior_slot_alpha=0.0125, prior_pos_alpha=0.000669873, slot_floor=0.01))
+
+    scalars = np.array([[0.0, 0.8, 0.2], [0.0, 1.0, 0.0]], np.float32)
+    pub = dict(own_deck=cards, hand_to_deck=np.tile(np.arange(4), (2, 1)), scalars=scalars, mask=np.ones((2, 4), bool))
+    rollout = SimpleNamespace(active=np.ones((1, 2), bool), done=np.ones((1, 2), bool),
+                              actions=np.array([[[1, 0], [2, 0]]]), frames=[Observation(pub, {})])
+    stats = adapter.rollout_metrics(rollout)
+    assert stats["match_duration_s"] == 0.25
+    assert stats["elixir_at_play"] == pytest.approx(8.0)
+    assert stats["card_plays"] == dict.fromkeys(adapter.deck, 0.0) | {"Fireball": 0.5, "Log": 0.5}
+    assert stats["family_spell_share"] == 1.0
+
+
+def test_cr_auxiliary_monitoring():
+    from splab.games.cr.adapter import Adapter
+
+    adapter = Adapter.__new__(Adapter)
+    adapter.device = "cpu"
+    adapter._candidate_ids = torch.arange(1, 9)
+    adapter._active_cards = torch.ones(8, dtype=torch.bool)
+    cycle_classes = np.array([[0, 0, 0, 0, 1, 2, 3, -100]])
+    cycle = torch.nn.functional.one_hot(torch.from_numpy(cycle_classes).clamp_min(0), 5).float() * 10
+    cycle[0, -1, 0] = -10
+    cycle = torch.nn.functional.pad(cycle, (1, 0))
+    resource = torch.zeros((1, 3), requires_grad=True)
+    pred = SimpleNamespace(aux=(resource, cycle, torch.zeros(1, 1, 2), torch.zeros(1, 1, 8)))
+    targets = dict(aux_resource_diff=np.array([[0.2, 0, 0]], np.float32), aux_resource_future_valid=np.array([True]),
+                   aux_enemy_cycle=cycle_classes, aux_enemy_revealed=np.arange(1, 9)[None, :],
+                   aux_future_lanes=np.zeros((1, 1, 2), np.float32), aux_future_lanes_valid=np.ones((1, 1), bool),
+                   aux_future_spatial=np.zeros((1, 1, 1), np.int8), aux_future_spatial_valid=np.ones(1, bool))
+    targets = {key: val[:, None] for key, val in targets.items()}
+    targets["enemy_deck_columns"] = np.arange(8)[None, :]
+    loss = adapter.auxiliary(pred, {}, targets, (np.array([0]), np.array([0])), slice(None))
+    assert loss.requires_grad and torch.isfinite(loss)
+    values = adapter.last_aux_metrics
+    for name, support in (("aux_cycle_acc", 7), ("aux_hand_acc", 1),
+                          ("aux_cycle_acc_rev8", 7), ("aux_hand_acc_rev4", 1)):
+        assert values[name].numerator == values[name].support == support
+    assert values["aux_elixir_mae"] == pytest.approx(2.0)
+
+
+
+
+def test_saved_state_allows_observation_cadence_but_guards_semantics(tmp_path):
+    from dataclasses import replace
+    from splab.profiles import load_profile
+    from splab.run import saved_state
+
+    cfg, _ = load_profile("configs/cr_xbow_v4_pfsp")
+    silent = replace(cfg, run=replace(cfg.run, snapshot_every=100, eval_every=0, auto_plot=False))
+    write_json(tmp_path / "config.json", silent.serializable())
+    write_json(tmp_path / "state.json", {"update": 925})
+    assert saved_state(tmp_path, cfg)["update"] == 925
+    for bad in (
+        replace(cfg, run=replace(cfg.run, seed=cfg.run.seed + 1)),
+        replace(cfg, run=replace(cfg.run, eval_pairs=cfg.run.eval_pairs + 8)),
+        replace(cfg, train=replace(cfg.train, lr=cfg.train.lr * 2)),
+    ):
+        with pytest.raises(ValueError, match="configuration differs"):
+            saved_state(tmp_path, bad)
