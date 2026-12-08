@@ -16,7 +16,7 @@ from pathlib import Path
 from queue import Empty, Queue
 import re
 import secrets
-from threading import Thread
+from threading import Condition, Thread
 from time import monotonic, perf_counter
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -29,15 +29,17 @@ from crrl.core.trainer import CHECKPOINT_VERSION, POLICY_KINDS
 from crrl.games.cr.actor import sample_cdf
 from crrl.games.cr.adapter import arena_identity, make_model, model_inputs, tensors
 from crrl.games.cr.arena import Arena
-from crrl.games.cr.catalog import CLASSIC_DECKS, Catalog
-from crrl.games.cr.parallel import deal_plan
+from crrl.games.cr.catalog import CLASSIC6, CLASSIC_DECKS, Catalog, pool_names
 from crrl.games.cr.replays import visible_frame, write_replay
 from crrl.games.cr.runtime import prepare_runtime
 from crrl.provenance import read_json
+from crrl.plotting import DECK_LABELS
 
 DATA = ROOT / "data"
 REPLAY_DIR = DATA / "human" / "cr" / "replays"
 DECK = CLASSIC_DECKS["pekka-bridge"]
+CLASSIC_CARDS = frozenset(card for key in CLASSIC6 for card in CLASSIC_DECKS[key])
+DECK_BY_CARDS = {frozenset(cards): name for name, cards in CLASSIC_DECKS.items()}
 
 
 def bots():
@@ -199,28 +201,35 @@ def psro_opponents(folder):
 
 
 def runs_opponents(root):
-    paths, mixtures = {}, {}
+    paths, mixtures, classic = {}, {}, set()
     for profile in sorted(root.rglob("config.json")):
         if profile.parent.relative_to(root).parts and any(
                 part.startswith(".") for part in profile.parent.relative_to(root).parts):
             continue
         try:
-            Config.from_dict(read_json(profile))
+            environment = Config.from_dict(read_json(profile)).environment
         except (OSError, ValueError):
             continue
         run = profile.parent
         name = str(run.relative_to(root))
+        labels = {}
         latest = run / "latest.pt"
         if latest.is_file():
-            paths[f"{name} / latest.pt"] = latest
+            labels[f"{name} / latest.pt"] = latest
         population, meta = psro_opponents(run)
         groups = ("checkpoints", "main", "exploiters")
         for group in groups:
             for file in sorted((run / group).glob("*.pt"), reverse=True):
-                paths[f"{name} / {group} / {file.name}"] = file
-        paths.update({f"{name} / {label}": file for label, file in population.items()})
-        mixtures.update({f"{name} / {label}": mix for label, mix in meta.items()})
-    return paths, mixtures
+                labels[f"{name} / {group} / {file.name}"] = file
+        labels.update({f"{name} / {label}": file for label, file in population.items()})
+        meta = {f"{name} / {label}": mix for label, mix in meta.items()}
+        paths.update(labels)
+        mixtures.update(meta)
+        if environment.deck == "classic6" or (environment.deck == "random" and
+                (environment.pool == "full112" or CLASSIC_CARDS.issubset(pool_names(environment.pool)))):
+            classic.update(labels)
+            classic.update(meta)
+    return paths, mixtures, classic
 
 
 @torch.inference_mode()
@@ -265,6 +274,7 @@ class Match:
         self.net = None
         self.update = None
         self.opponent = None
+        self.checkpoint_classic = False
         self.paused = True
         self._card_meta = build_card_meta(arena)
         self.queue = deque(maxlen=4)
@@ -276,11 +286,23 @@ class Match:
         self.new_game({"opponent": default_opponent, "paused": True})
 
     def options(self):
-        self._options, self._mixtures = runs_opponents(self.runs_folder)
+        self._options, self._mixtures, self._classic_options = runs_opponents(self.runs_folder)
         if self.checkpoint is not None:
             self._options[self.checkpoint.name] = self.checkpoint
+        return self._available()
+
+    def _available(self):
         available = bots() if set(self.arena.catalog.names) == set(DECK) else ("ScriptedBot",)
         return {**self._options, **dict.fromkeys(self._mixtures), **dict.fromkeys(available)}
+
+    def opponent_choices(self, refresh=False):
+        available = self.options() if refresh else self._available()
+        classic = self._classic_options.copy()
+        if self.classic:
+            classic.update((self.opponent, "ScriptedBot"))
+        if self.checkpoint_classic:
+            classic.add(self.checkpoint.name)
+        return dict(game_id=self.id, opponents=list(available), classic_opponents=sorted(classic))
 
     def _load_opponent(self, opponent, path):
         if path is None:
@@ -303,13 +325,9 @@ class Match:
             if (any(stored.get(key) != value for key, value in identity.items() if key != "deal_version")
                     or checkpoint["model_identity"] != identity["model"]):
                 raise ValueError("Runtime observation schema or card pool differs from the checkpoint")
-            def deal(seed):
-                return deal_plan(arena.catalog, config.environment.deck, [seed], seed)
-
             net = make_model(config, *model_inputs(arena))
             net.load_state_dict(checkpoint["model"])
             net.to(self.device).eval().requires_grad_(False)
-            arena.deal = deal
             return arena, None, net, int(checkpoint["update"])
         except BaseException:
             if arena is not self.arena:
@@ -335,6 +353,9 @@ class Match:
         if type(paused) is not bool:
             raise RequestError("paused 必须是布尔值")
         self._check_speed(speed)
+        choices = tuple(payload.get(key, "random") for key in ("human_deck", "opponent_deck"))
+        if any(key not in ("random", *CLASSIC6) for key in choices):
+            raise RequestError("未知经典卡组")
 
         path = options[opponent]
         if opponent in self._mixtures:
@@ -347,9 +368,18 @@ class Match:
             arena, bot, net, update = self._load_opponent(opponent, path)
         else:
             arena, bot, net, update = self.arena, self.bot, self.net, self.update
+        classic = CLASSIC_CARDS.issubset(arena.catalog.names)
         try:
-            if hasattr(arena, "deal"):
-                arena.plan = arena.deal(seed)
+            if classic:
+                pair = list(arena.catalog.classic_plan([seed], seed)[seed])
+                for seat, choice in zip((human, 1 - human), choices):
+                    if choice != "random":
+                        pair[seat] = CLASSIC_DECKS[choice]
+            else:
+                if "human_deck" in payload or "opponent_deck" in payload:
+                    raise RequestError("当前对手的卡池不支持经典卡组选择")
+                pair = arena.catalog.decks(seed)
+            arena.plan = {seed: tuple(pair)}
             arena.reset([seed])
         except BaseException:
             if arena is not self.arena:
@@ -361,6 +391,11 @@ class Match:
             self._card_meta = build_card_meta(arena)
         self.bot, self.net, self.update = bot, net, update
         self.human, self.ai = human, 1 - human
+        self.classic = classic
+        self.deck_choices = choices
+        self.decks = tuple(DECK_BY_CARDS.get(frozenset(pair[seat])) for seat in (human, 1 - human))
+        if self.checkpoint and self.checkpoint.name == opponent:
+            self.checkpoint_classic = classic
         self.seed, self.opponent, self.sampling, self.speed = seed, opponent, sampling, float(speed)
         self.selected_policy = path.name if path is not None else None
         self.id = uuid4().hex
@@ -425,7 +460,7 @@ class Match:
             raise RequestError("圣水不足，无法连续排队该牌", 409)
         self.queue.append(dict(action=action, slot=slot, col=col, row=row, card=card, cost=cost))
         return dict(accepted=True, game_id=self.id, decision_tick=self.frame[0],
-                    action=action, slot=slot, col=col, row=row, state=self.state())
+                    action=action, slot=slot, col=col, row=row, state=self.state(known_game=payload.get("game_id")))
 
     def card(self, index):
         return self.arena.v.vocabulary[index] if index >= 0 else None
@@ -540,7 +575,7 @@ class Match:
                                    x=x, y=y, point_tick=tick - int(point_age) if point else None))
         return sorted(own + public, key=lambda p: p["tick"])[-8:]
 
-    def state(self, perspective=False):
+    def state(self, perspective=False, known_game=None):
         arena, human, tick = self.arena, self.human, self.frame[0]
         mask = arena.v.masks[0, human, 1:arena.s.first_ability]
         if self.ended:
@@ -574,9 +609,9 @@ class Match:
             play_open_in_ticks=int(arena.get("play_open_in_ticks")[human]),
             human_seat=human, opponent=self.opponent, update=self.update,
             sampled_policy=self.selected_policy if self.opponent in self._mixtures else None,
-            opponents=list(self.options()), device=str(self.device) if self.net is not None else None,
-            rules=arena.v.data_version, deck=list(arena.catalog.names), deck_title=self.deck_title(),
-            card_meta=self._card_meta,
+            device=str(self.device) if self.net is not None else None,
+            rules=arena.v.data_version, deck_title=self.deck_title(),
+            human_deck=self.decks[0], opponent_deck=self.decks[1],
             sampling=self.sampling, speed=self.speed,
             paused=self.paused, ended=self.ended, result=self.result, error=self.error, seed=self.seed,
             sides=sides, entities=self._visible_entities(),
@@ -589,6 +624,9 @@ class Match:
             recent_plays=self._recent_plays(tick),
             step_ms=self.step_ms,
         )
+        if known_game != self.id:
+            state.update(self.opponent_choices(), card_meta=self._card_meta, deck=list(arena.catalog.names),
+                         deck_labels=DECK_LABELS, deck_choices=self.deck_choices)
         if perspective:
             state["ai"] = dict(
                 seat=self.ai, win_probability=self.win, win_history=self.win_history.copy(),
@@ -598,6 +636,8 @@ class Match:
         return state
 
     def deck_title(self):
+        if self.classic:
+            return " vs ".join(DECK_LABELS[key] for key in self.decks)
         deck_names = set(self.arena.catalog.names)
         if deck_names == set(CLASSIC_DECKS["xbow"]):
             return "3.0 速弩内战"
@@ -623,6 +663,9 @@ class GameLoop:
         # JPype shuts down the process-wide JVM from the main thread at exit.
         _jvm.start(runtime.install)
         self.commands = Queue()
+        self.changed = Condition()
+        self.revision = 0
+        self.closed = False
         self.ready = Future()
         self.thread = Thread(
             target=self._run, name="pekka-game",
@@ -642,13 +685,33 @@ class GameLoop:
         self.close()
 
     def close(self):
-        self.commands.put(None)
+        with self.changed:
+            self.closed = True
+            self.changed.notify_all()
+            self.commands.put(None)
         self.thread.join()
 
     def call(self, command, *args):
         result = Future()
-        self.commands.put((command, args, result))
+        with self.changed:
+            if self.closed:
+                raise RequestError("对战台已关闭", 503)
+            self.commands.put((command, args, result))
         return result.result()
+
+    def poll(self, perspective, known_game, since):
+        with self.changed:
+            if not self.changed.wait_for(
+                lambda: self.closed or (known_game, since) != (self.game_id, str(self.revision)), timeout=15
+            ):
+                return None
+        return self.call("state", perspective, known_game)
+
+    def _publish(self, game):
+        with self.changed:
+            self.game_id = game.id
+            self.revision += 1
+            self.changed.notify_all()
 
     def _run(self, checkpoint, device, cpu_threads, runs_folder):
         arena = None
@@ -665,9 +728,10 @@ class GameLoop:
             finally:
                 self.ready.set_exception(exc)
             return
+        self._publish(game)
         self.ready.set_result(None)
         handlers = {name: getattr(game, name) for name in
-                    ("state", "action", "new_game", "control", "replay")}
+                    ("state", "opponent_choices", "action", "new_game", "control", "replay")}
         deadline = monotonic() + STEP_SECONDS / game.speed
         try:
             while True:
@@ -681,6 +745,7 @@ class GameLoop:
                         game.ended, game.result = True, "error"
                         game.error = "对局推进失败，可重新开局"
                         game.queue.clear()
+                    self._publish(game)
                     interval = STEP_SECONDS / game.speed
                     deadline += interval
                     now = monotonic()
@@ -695,7 +760,13 @@ class GameLoop:
                 name, args, result = request
                 before = (game.paused, game.speed)
                 try:
-                    result.set_result(handlers[name](*args))
+                    response = handlers[name](*args)
+                    if name in ("new_game", "control", "action"):
+                        self._publish(game)
+                    if name != "replay":
+                        frame = response["state"] if name == "action" else response
+                        frame["revision"] = self.revision
+                    result.set_result(response)
                 except Exception as exc:
                     result.set_exception(exc)
                 else:
@@ -706,6 +777,8 @@ class GameLoop:
 
 
 class PlayHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
     def __init__(self, address, game, replay_dir=REPLAY_DIR):
         self.game = game
         self.replay_dir = replay_dir
@@ -714,6 +787,10 @@ class PlayHTTPServer(ThreadingHTTPServer):
 
 
 class PlayHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 30
+
     def log_message(self, fmt, *args):
         LOG.debug(fmt, *args)
 
@@ -722,28 +799,43 @@ class PlayHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if download:
             self.send_header("Content-Disposition", f'attachment; filename="{download}"')
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def _json(self, status, payload):
         self._send(status, "application/json; charset=utf-8",
                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
 
     def _body(self, *, empty_ok=False):
+        # Keep the connection reusable only after the whole body has been consumed.
+        keep_alive = not self.close_connection
+        self.close_connection = True
+        if self.headers.get("Transfer-Encoding") is not None or len(self.headers.get_all("Content-Length", [])) > 1:
+            raise RequestError("JSON 请求长度无效")
         try:
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
             raise RequestError("JSON 请求长度无效") from exc
         if size == 0 and empty_ok:
+            self.close_connection = not keep_alive
             return {}
         if not 0 < size <= 4096:
             raise RequestError("JSON 请求长度无效", 413 if size > 4096 else 400)
         if self.headers.get_content_type() != "application/json":
             raise RequestError("请求必须使用 application/json", 415)
+        data = self.rfile.read(size)
+        if len(data) != size:
+            raise RequestError("JSON 请求长度无效")
+        self.close_connection = not keep_alive
         try:
-            payload = json.loads(self.rfile.read(size))
+            payload = json.loads(data)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise RequestError("JSON 请求无效") from exc
         if not isinstance(payload, dict):
@@ -751,12 +843,29 @@ class PlayHandler(BaseHTTPRequestHandler):
         return payload
 
     def do_GET(self):
+        if self.headers.get("Transfer-Encoding") is not None or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
+            self.close_connection = True
+            self._json(400, {"error": "GET 请求不接受正文"})
+            return
+        try:
+            self._get()
+        except RequestError as exc:
+            self._json(exc.status, {"error": str(exc)})
+        except Exception:
+            LOG.exception("Play API failed")
+            self._json(500, {"error": "请求失败，请检查服务日志"})
+
+    def _get(self):
         url = urlsplit(self.path)
         if url.path == "/":
             self._send(200, "text/html; charset=utf-8", self.server.page)
+        elif url.path == "/api/opponents":
+            self._json(200, self.server.game.call("opponent_choices", True))
         elif url.path == "/api/state":
-            perspective = parse_qs(url.query).get("perspective") == ["1"]
-            self._json(200, self.server.game.call("state", perspective))
+            query = parse_qs(url.query)
+            response = self.server.game.poll(query.get("perspective") == ["1"],
+                                             query.get("game", [None])[0], query.get("since", [None])[0])
+            self._json(200, response)
         elif url.path.startswith("/replays/"):
             filename = url.path.removeprefix("/replays/")
             if REPLAY_FILE.fullmatch(filename):
@@ -785,6 +894,7 @@ class PlayHandler(BaseHTTPRequestHandler):
                 response = self.server.game.call(path.removeprefix("/api/"),
                                                  self._body(empty_ok=path == "/api/new_game"))
             else:
+                self.close_connection = True
                 raise RequestError("找不到接口", 404)
         except RequestError as exc:
             self._json(exc.status, {"error": str(exc)})

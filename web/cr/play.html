@@ -9,7 +9,10 @@
 *{box-sizing:border-box}
 body{margin:0;background:radial-gradient(ellipse at 25% 0,#1b2a28,transparent 52%),var(--bg);color:var(--text);font:14px/1.5 system-ui,sans-serif}
 main{max-width:1050px;margin:auto;padding:20px 24px 26px}
-header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:15px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin-bottom:15px}
+header h1{margin-right:auto}
+header label{display:grid;gap:2px;font-size:12px;color:var(--muted)}
+header select{min-width:9em;padding:4px 7px}
 h1,h2,p{margin:0}h1{font-size:clamp(22px,3.3vw,30px);letter-spacing:.02em}h2{font-size:15px}
 small,.muted{color:var(--muted)}
 #connection{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px}
@@ -87,7 +90,12 @@ summary{cursor:pointer;font-weight:720}
 </head>
 <body>
 <main>
-  <header><h1 id="mirror-title">皇室战争</h1><div id="connection" data-offline>连接竞技场</div></header>
+  <header>
+    <h1 id="mirror-title">皇室战争</h1>
+    <label hidden>我方卡组<select id="human-deck"></select></label>
+    <label hidden>对手卡组<select id="opponent-deck"></select></label>
+    <div id="connection" data-offline>连接竞技场</div>
+  </header>
   <div class="layout">
     <section class="match" aria-label="实时对战">
       <div class="scoreboard">
@@ -213,8 +221,8 @@ let state, mask, selected = null, hover = null;
 let dragging = false, dragPointerId = null, dragOrigin = null, dragMoved = false, dragStart = null, dragWasSelected = false;
 const postingSlots = new Set();
 let requestVersion = 0, pollEpoch = 0, changePending = false, feedbackUntil = 0, seenNoticeId = 0;
-let beforePositions = new Map(), nextPositions = new Map(), frameTime = 0, pollTimer = null;
-let optionKey = '', speedValue, offline = true;
+let beforePositions = new Map(), nextPositions = new Map(), frameTime = 0;
+let optionKey = '', speedValue, offline = true, pollController;
 
 const HOTKEYS = ['Q', 'W', 'E', 'R'];
 const HOTKEY_CODES = {KeyQ: 0, KeyW: 1, KeyE: 2, KeyR: 3, Digit1: 0, Digit2: 1, Digit3: 2, Digit4: 3};
@@ -244,11 +252,11 @@ const water = Array.from({length: 10}, () => {
   return segment;
 });
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const options = body === undefined ? {} : {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
   };
-  const response = await fetch(path, options);
+  const response = await fetch(path, {...options, signal});
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || '请求失败');
   return data;
@@ -307,9 +315,13 @@ function footprint(cardName, col, row) {
 }
 function syncSetupDirty() {
   if (!state) return;
+  const classic = state.classic_opponents.includes($('opponent').value);
+  for (const id of ['human-deck', 'opponent-deck']) $(id).parentElement.hidden = !classic;
   const dirty = $('opponent').value !== state.opponent
     || Number($('seat').value) !== state.human_seat
-    || $('sampling').value !== state.sampling;
+    || $('sampling').value !== state.sampling
+    || (classic && ($('human-deck').value !== state.deck_choices[0]
+                 || $('opponent-deck').value !== state.deck_choices[1]));
   $('restart').classList.toggle('dirty', dirty);
   $('restart').textContent = dirty ? '重开应用设置' : '重开对局';
   $('setup-note').hidden = !dirty;
@@ -338,8 +350,22 @@ function updateWaterBar(elixir) {
     segment.lastChild.style.width = (total - available) * 100 + '%';
   });
 }
+function updateOpponentMenu(data, changed) {
+  const key = data.opponents.join('\n');
+  if (changed || key !== optionKey) {
+    const chosen = changed ? data.opponent : $('opponent').value;
+    $('opponent').replaceChildren(...data.opponents.map(o => new Option(o, o)));
+    $('opponent').value = data.opponents.includes(chosen) ? chosen : data.opponent;
+    optionKey = key;
+  }
+}
 function applyState(data) {
   const changed = state?.game_id !== data.game_id;
+  if (!changed && state.revision > data.revision) return;
+  if (!changed && !data.card_meta) {
+    for (const key of ['card_meta', 'opponents', 'deck', 'classic_opponents', 'deck_labels', 'deck_choices'])
+      data[key] = state[key];
+  }
   if (changed) {
     cancelDrag(true);
     hover = null;
@@ -347,6 +373,11 @@ function applyState(data) {
     $('download').hidden = true;
     $('seat').value = data.human_seat;
     $('sampling').value = data.sampling;
+    for (const [i, id] of ['human-deck', 'opponent-deck'].entries()) {
+      $(id).replaceChildren(new Option('随机', 'random'),
+        ...Object.entries(data.deck_labels).map(([key, title]) => new Option(title, key)));
+      $(id).value = data.deck_choices[i];
+    }
     $('mirror-title').textContent = data.deck_title;
     document.title = `${data.deck_title} · CRRL`;
     feedbackUntil = 0;
@@ -361,13 +392,7 @@ function applyState(data) {
   }
   state = data;
   mask = atob(data.legal_mask);
-  const key = data.opponents.join('\n');
-  if (changed || key !== optionKey) {
-    const chosen = changed ? data.opponent : $('opponent').value;
-    $('opponent').replaceChildren(...data.opponents.map(o => new Option(o, o)));
-    $('opponent').value = data.opponents.includes(chosen) ? chosen : data.opponent;
-    optionKey = key;
-  }
+  updateOpponentMenu(data, changed);
   if (speedValue !== data.speed) {
     $('speed').value = data.speed;
     speedValue = data.speed;
@@ -1090,7 +1115,10 @@ async function change(path, data) {
   const version = ++requestVersion;
   try {
     const result = await api(path, data);
-    if (version === requestVersion) applyState(result);
+    if (version === requestVersion) {
+      pollEpoch++;
+      applyState(result);
+    }
   } catch (err) {
     feedback(err.message, 'error', 5000);
     if (state) $('speed').value = state.speed;
@@ -1098,8 +1126,10 @@ async function change(path, data) {
 }
 function restart() {
   if (!state) return;
+  const decks = $('human-deck').parentElement.hidden ? {} :
+    {human_deck: $('human-deck').value, opponent_deck: $('opponent-deck').value};
   change('/api/new_game', {opponent: $('opponent').value, human_seat: Number($('seat').value),
-    sampling: $('sampling').value, speed: Number($('speed').value), paused: false});
+    sampling: $('sampling').value, speed: Number($('speed').value), paused: false, ...decks});
 }
 function pause(forcePaused = null) {
   if (state && !state.ended) change('/api/control', {paused: forcePaused ?? !state.paused});
@@ -1121,8 +1151,21 @@ $('start-match').onclick = () => pause(false);
 $('restart').onclick = $('again').onclick = restart;
 $('export').onclick = $('finish-export').onclick = exportReplay;
 $('speed').onchange = () => { if (state) change('/api/control', {speed: Number($('speed').value)}); };
-for (const id of ['opponent', 'seat', 'sampling']) $(id).onchange = syncSetupDirty;
-$('perspective').addEventListener('toggle', () => { pollEpoch++; });
+for (const id of ['opponent', 'seat', 'sampling', 'human-deck', 'opponent-deck']) $(id).onchange = syncSetupDirty;
+$('opponent').addEventListener('focus', async () => {
+  try {
+    const options = await api('/api/opponents');
+    if (options.game_id !== state?.game_id) return;
+    state.opponents = options.opponents;
+    state.classic_opponents = options.classic_opponents;
+    updateOpponentMenu(state, false);
+    syncSetupDirty();
+  } catch (err) { feedback(err.message, 'error'); }
+});
+$('perspective').addEventListener('toggle', () => {
+  pollEpoch++;
+  if (pollController) pollController.abort();
+});
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     if (dragging || selected !== null) {
@@ -1141,17 +1184,25 @@ document.addEventListener('keydown', e => {
 });
 async function poll() {
   const version = requestVersion, epoch = pollEpoch;
+  const perspective = $('perspective').open;
+  const query = new URLSearchParams({perspective: perspective ? '1' : '0'});
+  if (state) {
+    query.set('game', state.game_id);
+    if (!!state.ai === perspective) query.set('since', state.revision);
+  }
+  pollController = new AbortController();
   try {
-    const data = await api('/api/state' + ($('perspective').open ? '?perspective=1' : ''));
-    if (version === requestVersion && epoch === pollEpoch && !changePending) applyState(data);
+    const data = await api('/api/state?' + query, undefined, pollController.signal);
+    if (data && version === requestVersion && epoch === pollEpoch && !changePending) applyState(data);
   } catch (err) {
+    if (err.name === 'AbortError') return;
     if (!offline) feedback('连接中断，正在重连', 'error');
     offline = true;
     $('connection').textContent = '正在重连';
     $('connection').setAttribute('data-offline', '');
   } finally {
-    const delay = state && !state.paused && !state.ended ? 60 : 180;
-    pollTimer = setTimeout(poll, delay);
+    pollController = null;
+    setTimeout(poll, offline ? 1000 : changePending ? 100 : 0);
   }
 }
 requestAnimationFrame(paint);
