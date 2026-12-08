@@ -150,6 +150,8 @@ def probes(trainer, clock, steps, detailed, *, wrap_train=True):
                         return fn(model, *args, **kwargs)
                 return call
             install(adapter, "forward", learner_forward)
+            if hasattr(adapter, "forward_policy"):
+                install(adapter, "forward_policy", timed("frozen_forward"))
             def transfer(fn):
                 def call(data, *args, **kwargs):
                     dest = kwargs.get("device", args[0] if args else None)
@@ -185,6 +187,8 @@ def summarize(args, rows):
                    updates_per_hour=3_600_000 * len(rows) / elapsed, peak_vram_mib=max(r["peak_vram_mib"] for r in rows),
                    reserved_mib=max(r["reserved_mib"] for r in rows),
                    phases_ms={k: v / len(rows) for k, v in phases.items()})
+    if "selectable_decisions" in rows[0]:
+        summary["selectable_decisions_per_sec"] = sum(r["selectable_decisions"] for r in rows) * 1000 / elapsed
     if "cr_vector_step_ms" in rows[0]:
         summary["cr_vector_step_ms"] = sum(r["cr_vector_step_ms"] for r in rows) / len(rows)
     write_json(args.output / "summary.json", summary)
@@ -234,6 +238,9 @@ def profile_pfsp(args, config):
                    sample_ms=1000 * metric["sample_seconds"], train_ms=1000 * metric["train_seconds"],
                    loss=metric["loss"], policy_entropy=metric["policy_entropy"], sgd_steps=metric["sgd_steps"],
                    magnet_alpha=metric["magnet_alpha"])
+        if "selectable_decisions" in metric:
+            row["selectable_decisions"] = metric["selectable_decisions"]
+            row["selectable_decisions_per_sec"] = metric["selectable_decisions"] * 1000 / elapsed
         row["phases_ms"]["sample"] = row["sample_ms"]
         row["phases_ms"]["train"] = row["train_ms"]
         row["phases_ms"]["other"] = elapsed - row["sample_ms"] - row["train_ms"]
@@ -276,7 +283,9 @@ def profile(args, config, folder):
                            updates_per_hour=3_600_000 / elapsed, peak_vram_mib=torch.cuda.max_memory_allocated(device) / 2**20,
                            reserved_mib=torch.cuda.max_memory_reserved(device) / 2**20,
                            phases_ms={k: ns / 1e6 for k, ns in clock.ns.items()} if detailed else {},
-                           loss=metrics["loss"], policy_entropy=metrics["policy_entropy"], decisions=metrics["decisions"])
+                           loss=metrics["loss"], policy_entropy=metrics["policy_entropy"], decisions=metrics["decisions"],
+                           selectable_decisions=metrics["selectable_decisions"],
+                           selectable_decisions_per_sec=metrics["selectable_decisions"] * 1000 / elapsed)
                 if "emagnet_kl" in metrics:
                     row["emagnet_kl"] = metrics["emagnet_kl"]
                 if gc_before is not None:
