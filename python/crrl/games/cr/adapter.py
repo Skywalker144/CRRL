@@ -170,18 +170,23 @@ class Adapter:
                     F.pad(mask, (0, 0, 1, 0)), inactive_prefix=1)
         return ActionTree.from_logits(cmd, legal, head)
 
-    def act(self, model, obs, generator, temperature=1.0, *, uniforms=None, graph_rows=None):
+    def act_group(self, model, obs, seats, generator, temperature=1.0):
+        return self.act(model, obs, generator, temperature, seats=seats)
+
+    def act(self, model, obs, generator, temperature=1.0, *, uniforms=None, graph_rows=None, seats=None):
         capture = graph_rows is not None or self.config.train.cuda_graph
         if capture and self.device.type == "cuda" and temperature == 1.0:
             actor = self._actors.get(model)
             if actor is None:
                 actor = self._actors[model] = Actor(model, self.device, bf16=self.config.train.bf16)
-            rows = len(obs["ent"])
+            rows = len(obs["ent"]) if seats is None else len(seats)
             if uniforms is None:
                 uniforms = torch.rand((rows, 2), generator=generator, device="cpu")
             capacity = graph_rows or max(8, 1 << (rows - 1).bit_length())
-            action, logp, value, shape = actor(obs, uniforms.numpy(), padded_rows=capacity)
+            action, logp, value, shape = actor(obs, uniforms.numpy(), padded_rows=capacity, seats=seats)
             return PolicyOutput(action, logp, value, shape=shape)
+        if seats is not None:
+            obs = {key: value[seats] for key, value in obs.items()}
         pred = self.forward(model, tensors(obs, self.device))
         cmd = pred.policy.cmd
         pos = pred.policy.heads[0].logits[..., 1:, :]
@@ -214,6 +219,12 @@ class Adapter:
                           aux=extra[0] if len(extra) == 2 else (),
                           shape=extra[-1], command_features=features)
 
+    def forward_policy(self, model, obs):
+        with torch.autocast(self.device.type, dtype=torch.bfloat16,
+                            enabled=self.device.type == "cuda" and self.config.train.bf16):
+            cmd, pos, _, mask = model(obs, with_value=False)
+        return self.distribution(cmd, pos, mask, normalized=True)
+
     def rows(self, frames, times, seats, device):
         prepare = ("ent", compact_entities) if self.config.train.compact_learner_entities else None
         return frame_rows(frames, times, seats, device, padded=("events", 2), prepare_field=prepare)
@@ -232,11 +243,13 @@ class Adapter:
             self._card_family = np.where(static.sum(-1) > 0, static.argmax(-1), -1)
         return self._card_family
 
-    def extra_metrics(self, current, public, actions):
+    def extra_metrics(self, current, public, actions, *, conditional_entropies=None):
         position = current.heads[0]
         size = position.legal[..., 1:, :].sum(-1)
         usable = size > 1
-        ent = categorical_entropy(position.logits[..., 1:, :]) / size.clamp_min(2).float().log()
+        entropy = (categorical_entropy(position.logits[..., 1:, :]) if conditional_entropies is None
+                   else conditional_entropies[0][..., 1:])
+        ent = entropy / size.clamp_min(2).float().log()
         ent = ent.clamp(0.0, 1.0)
         cards = hand_ids(public).long()
         if not hasattr(self, "_card_family_tensor"):
@@ -395,29 +408,38 @@ class Adapter:
 
         legal = tree.legal[..., 1:]
         count = legal.sum(-1, keepdim=True)
-        has_card = count.squeeze(-1) > 0
-        multi = count.squeeze(-1) >= 2
         slot = tree.cmd[..., 1:]
-        if horizon:
-            timing = torch.stack((tree.cmd[..., 0], logsumexp(slot, -1)), -1)
-            reference = tree.cmd.new_tensor((model.wait_reference, 1 - model.wait_reference)).log()
-        else:
-            timing = tree.cmd
-            wait = torch.where(count > 0, model.wait_reference, 1.0)
-            ref = torch.cat((wait, legal * ((1 - wait) / count.clamp_min(1))), -1)
-            reference = ref.masked_fill(ref == 0, 1).log().masked_fill(ref == 0, -torch.inf)
-        timing_kl = (categorical_kl(timing, reference) * has_card).sum() / has_card.sum().clamp_min(1)
-        size = tree.heads[0].legal[..., 1:, :].sum(-1)
-        uniform = tree.uniforms()
-        position_kl = categorical_kl(tree.heads[0].logits[..., 1:, :], uniform.heads[0].logits[..., 1:, :])
-        normalized = position_kl / size.clamp_min(2).float().log()
-        old_slot = old.cmd[..., 1:]
-        if horizon:
-            normalized = normalized.masked_fill(size <= 1, 0)
-            old_slot = old_slot.detach()
-        position_kl = (weighted(old_slot.exp(), normalized).sum(-1) * has_card).sum() / has_card.sum().clamp_min(1)
-        safe_slot = slot.masked_fill(count == 0, 0)
-        cond = (safe_slot - safe_slot.logsumexp(-1, keepdim=True)).masked_fill(~legal, -torch.inf)
-        uniform_slot = (-count.clamp_min(1).float().log()).expand_as(cond).masked_fill(~legal, -torch.inf)
-        slot_kl = (categorical_kl(uniform_slot, cond) * multi).sum() / multi.sum().clamp_min(1)
+        timing_kl = slot_kl = position_kl = tree.cmd.new_zeros(())
+        if cmd_alpha or pos_alpha:
+            has_card = count.squeeze(-1) > 0
+            choices = has_card.sum().clamp_min(1)
+        if cmd_alpha:
+            if horizon:
+                timing = torch.stack((tree.cmd[..., 0], logsumexp(slot, -1)), -1)
+                reference = tree.cmd.new_tensor((model.wait_reference, 1 - model.wait_reference)).log()
+            else:
+                timing = tree.cmd
+                wait = torch.where(count > 0, model.wait_reference, 1.0)
+                ref = torch.cat((wait, legal * ((1 - wait) / count.clamp_min(1))), -1)
+                reference = ref.masked_fill(ref == 0, 1).log().masked_fill(ref == 0, -torch.inf)
+            timing_kl = (categorical_kl(timing, reference) * has_card).sum() / choices
+        if pos_alpha:
+            size = tree.heads[0].legal[..., 1:, :].sum(-1)
+            uniform = tree.uniforms()
+            position_kl = categorical_kl(tree.heads[0].logits[..., 1:, :], uniform.heads[0].logits[..., 1:, :])
+            normalized = position_kl / size.clamp_min(2).float().log()
+            old_slot = old.cmd[..., 1:]
+            if horizon:
+                normalized = normalized.masked_fill(size <= 1, 0)
+                old_slot = old_slot.detach()
+            position_kl = (weighted(old_slot.exp(), normalized).sum(-1) * has_card).sum() / choices
+        elif tree.heads[0].logits.requires_grad:
+            # Preserve an explicit zero placement gradient without evaluating the prior.
+            position_kl = tree.heads[0].logits[..., :0].sum()
+        if slot_alpha:
+            multi = count.squeeze(-1) >= 2
+            safe_slot = slot.masked_fill(count == 0, 0)
+            cond = (safe_slot - safe_slot.logsumexp(-1, keepdim=True)).masked_fill(~legal, -torch.inf)
+            uniform_slot = (-count.clamp_min(1).float().log()).expand_as(cond).masked_fill(~legal, -torch.inf)
+            slot_kl = (categorical_kl(uniform_slot, cond) * multi).sum() / multi.sum().clamp_min(1)
         return cmd_alpha * timing_kl + slot_alpha * slot_kl + pos_alpha * position_kl
