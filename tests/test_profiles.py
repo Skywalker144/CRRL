@@ -130,10 +130,19 @@ def test_remote_gpu_slots(tmp_path, monkeypatch):
     assert status["gpu"] == remote and status["status"] == "complete"
 
 
-@pytest.mark.parametrize("deck,pairs,threads", [("classic6", 36, 8), ("xbow", 32, 12)])
-def test_launch_profiles(deck, pairs, threads):
-    cfg, _ = load_profile(f"configs/cr_{deck}_v4_pfsp")
-    assert (cfg.environment.deck, cfg.environment.threads) == (deck, threads)
+@pytest.mark.parametrize("deck,pairs", [("classic6", 36), ("xbow", 32)])
+def test_launch_profiles(deck, pairs, tmp_path):
+    profile = ROOT / f"configs/cr_{deck}_v4_pfsp"
+    cfg, _ = load_profile(profile)
+    assert cfg.environment.deck == deck
+    for name in ("env", "net", "selfplay", "train", "run"):
+        (tmp_path / f"{name}.cfg").write_text(f"@include {profile}/{name}.cfg\n")
+    workers = cfg.environment.threads + 1
+    (tmp_path / "env.cfg.local").write_text(f"[environment]\nthreads = {workers}\n")
+    moved = load_profile(tmp_path)[0].serializable()
+    expected = cfg.serializable()
+    expected["environment"]["threads"] = workers
+    assert moved == expected
     assert (cfg.network.width, cfg.network.layers, cfg.network.heads) == (256, 4, 8)
     assert cfg.selfplay.league_mode == "pfsp"
     assert (cfg.run.snapshot_every, cfg.run.eval_every, cfg.run.eval_pairs) == (50, 50, pairs)
