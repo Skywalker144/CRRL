@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from crrl.config import Config, Environment, Network, Run, SelfPlay, Train
+from crrl.config import LEGACY_PFSP_FIELDS, Config, Environment, Network, Run, SelfPlay, Train
 from crrl.core.trainer import Trainer, verify_policy
 from crrl.evaluation import load_entrant, match
 from crrl.games.cr.actor import Actor, policy_step
@@ -16,7 +16,7 @@ from crrl.games.cr.arena import ENTITY, GAME_SCALARS
 from crrl.games.cr.catalog import CLASSIC6, CLASSIC_DECKS, FIELDS
 from crrl.games.cr.parallel import opening_plan
 from crrl.profiles import load_profile
-from crrl.provenance import load, read_json, save
+from crrl.provenance import load, read_json, save, write_json
 
 POOLS = (("xbow", "full112"), ("classic6", "full112"),
          ("random", "classic32"), ("random", "full112"))
@@ -122,7 +122,18 @@ def test_graph_selected_logs_match_learner_contract(bf16):
         actor = Actor(model, adapter.device, bf16=bf16)
         actions, logs, values, _ = actor(data, uniforms)
         assert actions[2].tolist() == [0, 0] and logs[2].tolist() == [0, 0]
-        full = adapter.forward(model, tensors(data, adapter.device), with_command_features=True)
+        obs = tensors(data, adapter.device)
+        full = adapter.forward(model, obs, with_command_features=True)
+        policy = adapter.forward_policy(model, obs)
+        torch.testing.assert_close(full.policy.cmd, policy.cmd, atol=0, rtol=0)
+        torch.testing.assert_close(full.policy.heads[0].logits, policy.heads[0].logits, atol=0, rtol=0)
+        conditional = policy.conditional_entropies()
+        separate = adapter.extra_metrics(policy, obs, actions)
+        shared = adapter.extra_metrics(policy, obs, actions, conditional_entropies=conditional)
+        assert separate.keys() == shared.keys()
+        for name in separate:
+            torch.testing.assert_close(separate[name].numerator, shared[name].numerator, atol=0, rtol=0)
+            torch.testing.assert_close(separate[name].support, shared[name].support, atol=0, rtol=0)
         assert actions[:2, 0].min() > 0
         torch.testing.assert_close(logs, full.policy.selected(actions)[0], atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(values, full.value.sigmoid(), atol=1e-6, rtol=1e-6)
@@ -215,7 +226,10 @@ def test_cli_weights_initialize_across_pools_and_resume_rejects_changed_deal(tmp
         policy = source.policy()
         assert policy["kind"] == "crrl-policy"
         assert verify_policy(policy, source.adapter) == cfg
-        legacy = dict(policy, kind="splab-policy")
+        legacy_config = cfg.serializable()
+        for key in LEGACY_PFSP_FIELDS:
+            del legacy_config["selfplay"][key]
+        legacy = dict(policy, kind="splab-policy", config=legacy_config)
         assert verify_policy(legacy, source.adapter) == cfg
         with pytest.raises(ValueError, match="Expected a current CRRL policy checkpoint"):
             verify_policy(dict(policy, kind="other-policy"), source.adapter)
@@ -229,8 +243,13 @@ def test_cli_weights_initialize_across_pools_and_resume_rejects_changed_deal(tmp
     torch.testing.assert_close(result["model"], policy["model"])
     state_path = run_dir / read_json(run_dir / "state.json")["checkpoint"]
     state = load(state_path)
-    save(state_path, dict(state, policy=dict(state["policy"], kind=legacy["kind"])))
+    legacy_run = read_json(run_dir / "config.json")
+    for key in LEGACY_PFSP_FIELDS:
+        del legacy_run["selfplay"][key]
+    write_json(run_dir / "config.json", legacy_run)
+    save(state_path, dict(state, policy=dict(state["policy"], kind=legacy["kind"], config=legacy_run)))
     assert main([*common, "configs/cr_classic6_v4_pfsp", "--resume"]) == 0
+    assert read_json(run_dir / "config.json") == legacy_run
     resumed = load(run_dir / "latest.pt")
     assert resumed["kind"] == "crrl-policy"
     assert load(state_path)["policy"]["kind"] == legacy["kind"]
