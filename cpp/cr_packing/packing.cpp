@@ -217,7 +217,137 @@ PyObject* public_cycles(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+// The simulator stores a row of 18 bytes for each board row. Pack four rows
+// into nine bytes before starting a new group, including the wrapped boundary
+// column of mirrored even-footprint buildings.
+PyObject* masks(PyObject*, PyObject* args) {
+    PyObject *raw_arg, *flip_arg, *snap_arg;
+    if (!PyArg_ParseTuple(args, "OOO", &raw_arg, &flip_arg, &snap_arg)) return nullptr;
+    auto* raw = array(raw_arg, NPY_UINT8, 4);
+    auto* flip = array(flip_arg, NPY_BOOL, 1);
+    auto* snap = array(snap_arg, NPY_BOOL, 2);
+    if (!raw) return invalid("expected uint8 mask rows");
+    const auto batch = PyArray_DIM(raw, 0);
+    if (!shape(raw, {batch, 4, 32, 18}) || PyArray_STRIDE(raw, 3) != 1 ||
+        !shape(flip, {batch}) || !shape(snap, {batch, 4})) return invalid("invalid mask layout");
+    npy_intp dims[] = {batch, 4, 72};
+    auto* packed = reinterpret_cast<Array*>(PyArray_SimpleNew(3, dims, NPY_UINT8));
+    auto* playable = reinterpret_cast<Array*>(PyArray_SimpleNew(2, dims, NPY_BOOL));
+    if (!packed || !playable) {
+        Py_XDECREF(packed);
+        Py_XDECREF(playable);
+        return nullptr;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    for (npy_intp b = 0; b < batch; ++b) {
+        for (int slot = 0; slot < 4; ++slot) {
+            auto* out = static_cast<uint8_t*>(PyArray_GETPTR3(packed, b, slot, 0));
+            const int shift = at2<npy_bool>(snap, b, slot) ? (b % 2 ? 1 : -1) : 0;
+            uint32_t bits = 0;
+            uint8_t any = 0;
+            for (int y = 0; y < 32; ++y) {
+                const auto* row = static_cast<uint8_t*>(PyArray_GETPTR4(raw, b, slot, y, 0));
+                uint32_t line = 0;
+                for (int x = 0; x < 18; ++x) {
+                    any |= row[x];
+                    line |= uint32_t(row[x] & 1) << (at1<npy_bool>(flip, b) ? 17 - x : x);
+                }
+                if (at1<npy_bool>(flip, b)) {
+                    if (shift == 1) line = ((line << 1) & 0x3ffff) | (line >> 17);
+                    if (shift == -1) line = (line >> 1) | ((line & 1) << 17);
+                }
+                const int offset = (2 * y) % 8;
+                bits |= line << offset;
+                *out++ = static_cast<uint8_t>(bits);
+                *out++ = static_cast<uint8_t>(bits >> 8);
+                bits >>= 16;
+                if (offset == 6) {
+                    *out++ = static_cast<uint8_t>(bits);
+                    bits = 0;
+                }
+            }
+            *static_cast<npy_bool*>(PyArray_GETPTR2(playable, b, slot)) = any != 0;
+        }
+    }
+    Py_END_ALLOW_THREADS
+    return Py_BuildValue("NN", packed, playable);
+}
+
+PyObject* unit_targets(PyObject*, PyObject* args) {
+    PyObject *fields, *flip_arg, *cost_arg, *roles_arg;
+    int character, building, alive;
+    if (!PyArg_ParseTuple(args, "OOOOiii", &fields, &flip_arg, &cost_arg, &roles_arg,
+                          &character, &building, &alive)) return nullptr;
+    if (!PyTuple_Check(fields) || PyTuple_GET_SIZE(fields) != 9) return invalid("expected nine unit fields");
+    Array* src[9];
+    for (int i = 0; i < 9; ++i) {
+        src[i] = array(PyTuple_GET_ITEM(fields, i), NPY_INT32, 2);
+        if (!src[i]) return invalid("expected strided int32 unit fields");
+    }
+    const auto games = PyArray_DIM(src[0], 0), capacity = PyArray_DIM(src[0], 1);
+    if (games > NPY_MAX_INTP / 2) return invalid("unit batch is too large");
+    for (auto* field : src)
+        if (!shape(field, {games, capacity})) return invalid("inconsistent unit field layout");
+    auto* flips = array(flip_arg, NPY_BOOL, 1);
+    auto* cost = array(cost_arg, NPY_FLOAT32, 1);
+    auto* roles = array(roles_arg, NPY_INT8, 1);
+    if (!shape(flips, {2 * games}) || !cost || !shape(roles, {PyArray_DIM(cost, 0)}))
+        return invalid("invalid unit lookup layout");
+    npy_intp dims[] = {2 * games, 6, 72};
+    auto* power = reinterpret_cast<Array*>(PyArray_SimpleNew(1, dims, NPY_FLOAT32));
+    auto* heat = reinterpret_cast<Array*>(PyArray_ZEROS(3, dims, NPY_UINT8, 0));
+    if (!power || !heat) {
+        Py_XDECREF(power);
+        Py_XDECREF(heat);
+        return nullptr;
+    }
+    bool bad = false;
+    Py_BEGIN_ALLOW_THREADS
+    for (npy_intp g = 0; g < games && !bad; ++g) {
+        enum Field { present, unit_kind, side, flags, row_id, hp, max_hp, x, y };
+        // bincount accumulates in double in row order before casting to float32.
+        double sum[2] = {};
+        for (npy_intp e = 0; e < capacity; ++e) {
+            auto read = [&](int k) { return at2<int32_t>(src[k], g, e); };
+            if (!read(present)) continue;
+            const int kind = read(unit_kind), owner = read(side), id = read(row_id);
+            if ((kind != character && kind != building) || owner < 0 || owner > 1 ||
+                !(read(flags) & alive) || id < 0) continue;
+            if (id >= PyArray_DIM(cost, 0) || at1<int8_t>(roles, id) > 2) {
+                bad = true;
+                break;
+            }
+            const double fraction = static_cast<double>(read(hp)) / std::max(1, read(max_hp));
+            sum[owner] += std::clamp(fraction, 0., 1.) * at1<float>(cost, id);
+            const int role = at1<int8_t>(roles, id);
+            if (role < 0) continue;
+            for (int viewer = 0; viewer < 2; ++viewer) {
+                const auto seat = 2 * g + viewer;
+                const bool mirror = (viewer == 0) != bool(at1<npy_bool>(flips, seat));
+                const int32_t sx = mirror ? static_cast<int32_t>(18000u - read(x)) : read(x);
+                const int32_t sy = viewer ? static_cast<int32_t>(32000u - read(y)) : read(y);
+                const auto col = std::clamp(sx / 1000, 0, 17);
+                const auto row = std::clamp(sy / 1000, 0, 31);
+                const int cell = 18 * row + col;
+                *static_cast<uint8_t*>(PyArray_GETPTR3(heat, seat, 3 * (viewer != owner) + role, cell / 8))
+                    |= 1 << (cell % 8);
+            }
+        }
+        for (int side = 0; side < 2; ++side)
+            *static_cast<float*>(PyArray_GETPTR1(power, 2 * g + side)) = static_cast<float>(sum[side]);
+    }
+    Py_END_ALLOW_THREADS
+    if (bad) {
+        Py_DECREF(power);
+        Py_DECREF(heat);
+        return invalid("invalid live unit vocabulary ID or role");
+    }
+    return Py_BuildValue("NN", power, heat);
+}
+
 PyMethodDef methods[] = {
+    {"masks", masks, METH_VARARGS, "Mirror and pack public placement masks."},
+    {"unit_targets", unit_targets, METH_VARARGS, "Aggregate privileged unit strength and spatial labels."},
     {"entities", entities, METH_VARARGS, "Pack sorted public entity tokens and overflow."},
     {"history", history, METH_VARARGS, "Update visible events."},
     {"public_cycles", public_cycles, METH_VARARGS, "Read the four latest shown enemy cards."},
