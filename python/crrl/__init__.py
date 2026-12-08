@@ -1,4 +1,4 @@
-"""SPLab Clash Royale training runtime."""
+"""CRRL Clash Royale training runtime."""
 
 from pathlib import Path
 

@@ -8,12 +8,12 @@ import pytest
 import torch
 from torch import nn
 
-from splab.config import SelfPlay
-from splab.core.league import Opponent, OpponentPool, resident_roster
-from splab.core.trainer import Trainer
-from splab.evaluation import match
-from splab.profiles import load_profile
-from splab.provenance import load, read_json, save, write_json
+from crrl.config import SelfPlay
+from crrl.core.league import Opponent, OpponentPool, resident_roster
+from crrl.core.trainer import Trainer
+from crrl.evaluation import match
+from crrl.profiles import load_profile
+from crrl.provenance import load, read_json, save, write_json
 
 
 @pytest.mark.parametrize("mode", ["pfsp", "uniform_fsp"])
@@ -73,7 +73,7 @@ def test_pfsp_normalizes_large_finite_epsilon(tmp_path):
 
 
 def test_fixed_slot_models_reload_weights_and_buffers_in_place(tmp_path, monkeypatch):
-    from splab.core import trainer as training
+    from crrl.core import trainer as training
 
     class Stateless:
         device = torch.device("cpu")
@@ -154,10 +154,10 @@ def test_fixed_slot_models_reload_weights_and_buffers_in_place(tmp_path, monkeyp
 @pytest.mark.native_cr
 @pytest.mark.gpu
 def test_cr_graph_slots_survive_checkpoint_rotation_and_evaluation(tmp_path, monkeypatch):
-    from splab.games.cr.actor import policy_step
+    from crrl.games.cr.actor import policy_step
 
     assert torch.cuda.is_available(), "CUDA integration test requires a free device"
-    monkeypatch.setenv("SPLAB_CR_PACKER", "native")
+    monkeypatch.setenv("CRRL_CR_PACKER", "native")
     base, _ = load_profile("configs/checks/cr_smoke")
     cfg = replace(base, run=replace(base.run, device="cuda"),
                   selfplay=replace(base.selfplay, league_mode="pfsp", active_opponents=2),
@@ -222,8 +222,8 @@ def test_cr_graph_slots_survive_checkpoint_rotation_and_evaluation(tmp_path, mon
 
 
 def test_cr_cap_wait_exposure_and_expected_loss():
-    from splab.core.regularizers import cap_wait_penalty
-    from splab.games.cr.parallel import cap_wait_step
+    from crrl.core.regularizers import cap_wait_penalty
+    from crrl.games.cr.parallel import cap_wait_step
 
     streak = np.zeros(2)
     for step in range(5):
@@ -243,7 +243,7 @@ def test_cr_cap_wait_exposure_and_expected_loss():
 
 @pytest.mark.native_cr
 def test_native_cap_wait_resets_on_play_and_episode_boundary():
-    from splab.games.cr.adapter import Adapter
+    from crrl.games.cr.adapter import Adapter
 
     base, _ = load_profile("configs/checks/cr_smoke")
     cfg = replace(base, train=replace(base.train, cap_wait_cost_per_second=.0004))
@@ -275,7 +275,7 @@ def test_native_cap_wait_resets_on_play_and_episode_boundary():
 
 
 def test_training_metrics_use_selection_and_exact_support():
-    from splab.core.trainer import reduce_minibatch_metrics
+    from crrl.core.trainer import reduce_minibatch_metrics
 
     scalar = ("choice_count", "anchor_kl", "magnet_loss", "policy_loss", "value_bce")
     ratios = ("aux_hand_acc_rev4", "aux_cycle_acc_rev8", "empty")
@@ -295,7 +295,7 @@ def test_training_metrics_use_selection_and_exact_support():
 
 @pytest.mark.parametrize("mode", ["window_rev", "mix_rev"])
 def test_magnet_journal_failure_preserves_committed_checkpoint(tmp_path, mode):
-    from splab.core.magnets import Magnet
+    from crrl.core.magnets import Magnet
 
     cfg = SelfPlay(magnet_mode=mode, magnet_warmup=0, magnet_lag=1, snapshot_every=1, mix_fractions=(0.5,))
     trainer = object.__new__(Trainer)

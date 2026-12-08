@@ -1,4 +1,4 @@
-"""SPLab command line."""
+"""CRRL command line."""
 
 import argparse
 import json
@@ -27,7 +27,7 @@ def evaluation_args(parser):
 
 
 def parser():
-    cli = argparse.ArgumentParser(prog="splab", allow_abbrev=False)
+    cli = argparse.ArgumentParser(prog="crrl", allow_abbrev=False)
     cli.add_argument("--version", action="version", version=__version__)
     commands = cli.add_subparsers(dest="command", required=True)
     check = commands.add_parser("check-config", help="expand and validate an arm or experiment profile")

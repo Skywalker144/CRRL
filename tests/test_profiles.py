@@ -5,12 +5,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from splab import ROOT
-from splab.config import Config, SelfPlay, Train
-from splab.experiment import arm_launch, experiment_plan, run_experiment
-from splab.profiles import GROUPS, builtin_profiles, default_output, load_profile, read_sections
-from splab.provenance import read_json
-from splab.run import launch_plan
+from crrl import ROOT
+from crrl.config import Config, SelfPlay, Train
+from crrl.experiment import arm_launch, experiment_plan, run_experiment
+from crrl.profiles import GROUPS, builtin_profiles, default_output, load_profile, read_sections
+from crrl.provenance import read_json
+from crrl.run import launch_plan
 
 
 def test_every_builtin_profile():
@@ -102,7 +102,7 @@ def test_remote_gpu_slots(tmp_path, monkeypatch):
     args = ["run", "--config", plan["arms"][0]["profile"],
             "--run-dir", plan["arms"][0]["run_dir"], "--updates", "2", "--resume"]
     command, env, stdin = arm_launch(local, args, plan["work_dir"])
-    assert command == [sys.executable, "-m", "splab", *args] and env["CUDA_VISIBLE_DEVICES"] == "0" and stdin is None
+    assert command == [sys.executable, "-m", "crrl", *args] and env["CUDA_VISIBLE_DEVICES"] == "0" and stdin is None
     command, _, stdin = arm_launch(remote, args, plan["work_dir"])
     assert stdin == subprocess.PIPE and command[0] == "ssh" and command[-2] == "sky-5090"
     guard, launch = command[-1].split("}; ", 1)
@@ -120,9 +120,9 @@ def test_remote_gpu_slots(tmp_path, monkeypatch):
     child.poll.return_value = 0
     launch = Mock(return_value=child)
     published = Mock(side_effect=[False, True])
-    monkeypatch.setattr("splab.experiment.subprocess.Popen", launch)
-    monkeypatch.setattr("splab.experiment.arm_state", published)
-    monkeypatch.setattr("splab.experiment.initialize", lambda plan: {})
+    monkeypatch.setattr("crrl.experiment.subprocess.Popen", launch)
+    monkeypatch.setattr("crrl.experiment.arm_state", published)
+    monkeypatch.setattr("crrl.experiment.initialize", lambda plan: {})
     run_experiment(plan)
     actual, = launch.call_args.args
     assert actual[-2] == "sky-5090" and "--resume" in shlex.split(actual[-1])

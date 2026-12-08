@@ -5,8 +5,8 @@ import numpy as np
 import pytest
 import torch
 
-from splab.core.action_space import ActionTree
-from splab.core.returns import lambda_returns, vtrace_returns
+from crrl.core.action_space import ActionTree
+from crrl.core.returns import lambda_returns, vtrace_returns
 
 def test_hand_computed_vtrace():
     # A two-step episode followed by a two-step fragment. The final row bootstraps an unfinished rollout.
@@ -42,8 +42,8 @@ def test_on_policy_vtrace_lambda(lam):
 @pytest.mark.gpu
 @pytest.mark.native_cr
 def test_tempered_actor_vtrace_cuda(tmp_path):
-    from splab.core.trainer import Trainer
-    from splab.profiles import load_profile
+    from crrl.core.trainer import Trainer
+    from crrl.profiles import load_profile
 
     base, _ = load_profile("configs/checks/cr_smoke")
     temperature = 1.7
@@ -71,8 +71,8 @@ def test_tempered_actor_vtrace_cuda(tmp_path):
 
 @pytest.mark.native_cr
 def test_unit_temperature_preserves_actor_stream(tmp_path):
-    from splab.core.trainer import Trainer
-    from splab.profiles import load_profile
+    from crrl.core.trainer import Trainer
+    from crrl.profiles import load_profile
 
     base, _ = load_profile("configs/checks/cr_smoke")
     base = replace(base, run=replace(base.run, device="cpu"))
@@ -92,7 +92,7 @@ def test_unit_temperature_preserves_actor_stream(tmp_path):
     dict(vtrace_rho_bar=1.01), dict(behavior_temperature=.001), dict(behavior_temperature=float("nan")),
 ])
 def test_vtrace_configuration_rejects_unstable_values(settings):
-    from splab.profiles import load_profile
+    from crrl.profiles import load_profile
 
     cfg, _ = load_profile("configs/checks/cr_smoke")
     with pytest.raises(ValueError):
@@ -100,7 +100,7 @@ def test_vtrace_configuration_rejects_unstable_values(settings):
 
 
 def test_vtrace_win_target_is_a_convex_combination():
-    from splab.core.returns import vtrace_returns
+    from crrl.core.returns import vtrace_returns
 
     rng = np.random.default_rng(123)
     for rho, c in ((.95, .6), (1., 1.), (.1, .1)):

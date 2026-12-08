@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from splab.games.base import Observation, RolloutFrames, frame_rows
+from crrl.games.base import Observation, RolloutFrames, frame_rows
 
 
 def test_frame_rows_preserve_padded_time_seat_order():
@@ -37,8 +37,8 @@ def test_frame_rows_preserve_padded_time_seat_order():
 
 @pytest.mark.native_cr
 def test_compact_cr_learner_keeps_masked_policy_and_gradients():
-    from splab.games.cr.adapter import Adapter
-    from splab.profiles import load_profile
+    from crrl.games.cr.adapter import Adapter
+    from crrl.profiles import load_profile
 
     cfg, _ = load_profile("configs/checks/cr_smoke")
     dense = Adapter(cfg, "cpu")
@@ -78,10 +78,10 @@ def test_compact_cr_learner_keeps_masked_policy_and_gradients():
 
 @pytest.mark.native_cr
 def test_cr_battlenet_auxiliary_and_target_contract():
-    from splab.games.cr.adapter import Adapter, tensors
-    from splab.games.cr.battle import AUX_HORIZONS
-    from splab.games.cr.targets import LEAGUE_AUX_WEIGHTS
-    from splab.profiles import load_profile
+    from crrl.games.cr.adapter import Adapter, tensors
+    from crrl.games.cr.battle import AUX_HORIZONS
+    from crrl.games.cr.targets import LEAGUE_AUX_WEIGHTS
+    from crrl.profiles import load_profile
 
     base, _ = load_profile("configs/checks/cr_smoke")
     cfg = replace(base, run=replace(base.run, device="cpu"))
@@ -107,8 +107,8 @@ def test_cr_battlenet_auxiliary_and_target_contract():
 
 @pytest.mark.native_cr
 def test_cr_training_session_reset_matches_fresh_episode():
-    from splab.games.cr.adapter import Adapter
-    from splab.profiles import load_profile
+    from crrl.games.cr.adapter import Adapter
+    from crrl.profiles import load_profile
 
     cfg, _ = load_profile("configs/checks/cr_smoke")
     adapter = Adapter(cfg, "cpu")
@@ -136,7 +136,7 @@ def test_cr_training_session_reset_matches_fresh_episode():
 
 @pytest.mark.gpu
 def test_cr_actor_packet_replaces_padded_rows_and_history_tail():
-    from splab.games.cr.actor import Packet
+    from crrl.games.cr.actor import Packet
 
     data = {"events": np.arange(5 * 2 * 6 * 7, dtype=np.int16).reshape(5, 2, 6, 7),
             "cards": np.arange(5 * 8, dtype=np.int16).reshape(5, 8)}
@@ -156,8 +156,8 @@ def test_cr_actor_packet_replaces_padded_rows_and_history_tail():
 @pytest.mark.gpu
 @pytest.mark.parametrize("inactive_prefix", (0, 1))
 def test_frozen_policy_cache_preserves_float32_and_sample_order(inactive_prefix):
-    from splab.core.action_space import ActionTree, Head
-    from splab.core.frozen_cache import FrozenPolicyCache
+    from crrl.core.action_space import ActionTree, Head
+    from crrl.core.frozen_cache import FrozenPolicyCache
 
     device = torch.device("cuda")
     rows = torch.arange(4, device=device)
@@ -185,8 +185,8 @@ def test_frozen_policy_cache_preserves_float32_and_sample_order(inactive_prefix)
 
 @pytest.mark.native_cr
 def test_cr_slot_kl_tail_reaches_rare_battlenet_logit():
-    from splab.games.cr.adapter import Adapter, tensors
-    from splab.profiles import load_profile
+    from crrl.games.cr.adapter import Adapter, tensors
+    from crrl.profiles import load_profile
 
     base, _ = load_profile("configs/checks/cr_smoke")
     settings = replace(base.selfplay, prior_mode="game_default", prior_decay_updates=10, slot_kl_tail=0.0015)
@@ -219,9 +219,9 @@ def test_cr_slot_kl_tail_reaches_rare_battlenet_logit():
 @pytest.mark.native_cr
 def test_cr_rollout_metrics_and_dashboards(tmp_path):
     from dataclasses import replace
-    from splab.plotting import plot_run
-    from splab.profiles import load_profile
-    from splab.run import run
+    from crrl.plotting import plot_run
+    from crrl.profiles import load_profile
+    from crrl.run import run
 
     base, _ = load_profile("configs/checks/cr_smoke")
     cfg = replace(base,

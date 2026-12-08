@@ -1,6 +1,6 @@
-# SPLab
+# CRRL
 
-SPLab trains and evaluates Clash Royale policies in two-player, zero-sum crforge Ladder battles. BattleNetV4 uses one stateless policy and observation contract for fixed mirrors, the six classic decks, and random decks from the 32- or 112-card pool.
+CRRL trains and evaluates Clash Royale policies in two-player, zero-sum crforge Ladder battles. BattleNetV4 uses one stateless policy and observation contract for fixed mirrors, the six classic decks, and random decks from the 32- or 112-card pool.
 
 ## Start here
 
@@ -27,8 +27,8 @@ The full suite uses the native simulator and CUDA. For a CPU-only subset, select
 
 | Task | Documentation | Source |
 | --- | --- | --- |
-| Configure a run or compare experiment arms | [Configuration](docs/configuration.md) | [Profiles](python/splab/profiles.py), [scheduler](python/splab/experiment.py) |
-| Inspect training objectives, magnets or leagues | [Algorithms](docs/algorithms.md) | [Trainer](python/splab/core/trainer.py), [core package](python/splab/core/) |
-| Change decks, observations, model or browser play | [CR](docs/cr.md) | [Simulator adapter](python/splab/games/cr/), [browser](web/cr/) |
-| Run paired matches or compare snapshots | [Evaluation](docs/evaluation.md) | [Matches](python/splab/evaluation.py), [AutoElo](python/splab/autoelo.py) |
+| Configure a run or compare experiment arms | [Configuration](docs/configuration.md) | [Profiles](python/crrl/profiles.py), [scheduler](python/crrl/experiment.py) |
+| Inspect training objectives, magnets or leagues | [Algorithms](docs/algorithms.md) | [Trainer](python/crrl/core/trainer.py), [core package](python/crrl/core/) |
+| Change decks, observations, model or browser play | [CR](docs/cr.md) | [Simulator adapter](python/crrl/games/cr/), [browser](web/cr/) |
+| Run paired matches or compare snapshots | [Evaluation](docs/evaluation.md) | [Matches](python/crrl/evaluation.py), [AutoElo](python/crrl/autoelo.py) |
 | Measure local training performance | [Pipeline profiling](docs/pipeline_tuning.md) | [Profiler](scripts/profile_pipeline.py) |

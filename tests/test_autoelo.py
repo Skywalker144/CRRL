@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from splab.autoelo import load_evaluation, selection
+from crrl.autoelo import load_evaluation, selection
 
 
 def test_elapsed_cross_links_and_missing_times(tmp_path):

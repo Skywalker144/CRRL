@@ -5,13 +5,13 @@ import pytest
 import torch
 from torch import nn
 
-from splab.config import SelfPlay
-from splab.core.action_space import ActionTree, Head, chain_kl, mixture_kl
-from splab.core.magnets import Magnet, loss
-from splab.core.psro_solver import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
-from splab.core.regularizers import entropy_barrier
-from splab.core.returns import gae, lambda_returns
-from splab.core.surrogates import adaptive_epsilon, clipped_objective, objective
+from crrl.config import SelfPlay
+from crrl.core.action_space import ActionTree, Head, chain_kl, mixture_kl
+from crrl.core.magnets import Magnet, loss
+from crrl.core.psro_solver import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
+from crrl.core.regularizers import entropy_barrier
+from crrl.core.returns import gae, lambda_returns
+from crrl.core.surrogates import adaptive_epsilon, clipped_objective, objective
 
 pytestmark = pytest.mark.filterwarnings("error")
 
@@ -194,10 +194,10 @@ def test_prd_nash_and_bt():
 
 
 def test_stateless_trainer_resumes_optimizer_and_rng(tmp_path):
-    from splab.config import Config, Environment, Network, Run, Train
-    from splab.core.trainer import Trainer
-    from splab.games.base import Observation, PolicyOutput, Prediction, Transition
-    from splab.provenance import load, save
+    from crrl.config import Config, Environment, Network, Run, Train
+    from crrl.core.trainer import Trainer
+    from crrl.games.base import Observation, PolicyOutput, Prediction, Transition
+    from crrl.provenance import load, save
 
     class Session:
         def __init__(self, games, seed):
@@ -312,8 +312,8 @@ def test_exact_cr_placement_mixture():
 
 def test_cr_game_prior_finite_across_legal_card_counts():
     from types import SimpleNamespace
-    from splab.config import Config, Environment, Network, Run, Train
-    from splab.games.cr.adapter import Adapter
+    from crrl.config import Config, Environment, Network, Run, Train
+    from crrl.games.cr.adapter import Adapter
 
     cfg = Config(Environment(deck="xbow"), Network(),
                  SelfPlay(prior_mode="game_default"), Train(), Run(device="cpu"))
@@ -368,8 +368,8 @@ def test_magnet_prunes_expired_snapshots_and_restores(tmp_path):
 
 
 def test_trainer_assign_respects_historical_ratio(tmp_path):
-    from splab.core.league import Opponent
-    from splab.core.trainer import Trainer
+    from crrl.core.league import Opponent
+    from crrl.core.trainer import Trainer
 
     trainer = object.__new__(Trainer)
     trainer.rng = np.random.default_rng(42)
@@ -391,7 +391,7 @@ def test_trainer_assign_respects_historical_ratio(tmp_path):
 
 
 def test_plot_autoelo_with_wall_clock_hours(tmp_path):
-    from splab.plotting import plot_autoelo
+    from crrl.plotting import plot_autoelo
 
     result = {
         "timeline": [

@@ -24,6 +24,7 @@ from .league import MainMixture, resident_roster
 from .schedules import KLAdaptiveLR, scale
 
 CHECKPOINT_VERSION = 3
+POLICY_KINDS = ("crrl-policy", "splab-policy")
 
 class _RolloutTransfers:
     """Stage actor outputs by contiguous row ranges, then wait once before stepping."""
@@ -68,8 +69,8 @@ def initialized(adapter, seed, factory):
 
 
 def verify_policy(payload: dict, adapter, *, initialization=False, evaluation=False) -> Config:
-    if payload.get("version") != CHECKPOINT_VERSION or payload.get("kind") != "splab-policy":
-        raise ValueError("Expected a current SPLab policy checkpoint")
+    if payload.get("version") != CHECKPOINT_VERSION or payload.get("kind") not in POLICY_KINDS:
+        raise ValueError("Expected a current CRRL policy checkpoint")
     source = Config.from_dict(payload["config"])
     if payload.get("signature") != source.signature():
         raise ValueError("Checkpoint policy signature differs from its configuration")
@@ -208,7 +209,7 @@ class Trainer:
         self._retired_scopes.clear()
 
     def policy(self, *, update=None):
-        return dict(version=CHECKPOINT_VERSION, kind="splab-policy",
+        return dict(version=CHECKPOINT_VERSION, kind="crrl-policy",
                     update=self.update if update is None else update, signature=self.config.signature(),
                     identity=self.adapter.identity(), model_identity=self.adapter.model_identity(),
                     config=self.config.serializable(),
@@ -493,7 +494,7 @@ class Trainer:
             stats["cap_wait_paid_rate"] = float(paid.sum() / max(1, choice_active.sum()))
         rollout = RolloutBatch(frames, actions_arr, old_logp, value, advantage, targets, ends, active,
                                stats, shape_targets, behavior_logp, selectable=selectable,
-                               cap_wait_exposure=cap_exposure)
+                               cap_wait_exposure=cap_exposure, scores=win_rewards.sum(axis=0))
         if hasattr(adapter, "rollout_metrics"):
             rollout.stats.update(adapter.rollout_metrics(rollout))
         if self.config.selfplay.cf_regret_weight:

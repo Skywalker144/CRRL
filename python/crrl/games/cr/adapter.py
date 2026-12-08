@@ -259,6 +259,8 @@ class Adapter:
         family_table = self.card_families()
         actions = rollout.actions
         steps = len(rollout.frames)
+        classic = self.deck is None and self.config.environment.deck == "classic6"
+        cap_by_seat = np.zeros(active.shape[1], dtype=np.int64) if classic else None
         opp_total = wait_on_opp = active_total = elx8_total = cap_total = 0
         family_hist = np.zeros((3, 576), dtype=np.int64)
         play_counts = np.zeros(len(family_table), dtype=np.int64)
@@ -274,7 +276,10 @@ class Adapter:
             scalars = pub["scalars"][act_row]
             avail = (scalars[:, 1].astype(np.float32) - scalars[:, 2].astype(np.float32)) * 10.0
             elx8_total += int((avail >= 8.0).sum())
-            cap_total += int((avail >= 9.99).sum())
+            at_cap = avail >= 9.99
+            cap_total += int(at_cap.sum())
+            if cap_by_seat is not None:
+                cap_by_seat[act_row] += at_cap
             has_card = pub["mask"][act_row].any(axis=-1)
             opp_total += int(has_card.sum())
             wait_on_opp += int((has_card & (cmd == 0)).sum())
@@ -292,16 +297,31 @@ class Adapter:
             valid = fams >= 0
             if valid.any():
                 np.add.at(family_hist, (fams[valid], play_pos[valid]), 1)
-        learners = active.any(axis=0)
+        decisions = active.sum(axis=0) if classic else None
+        learners = decisions > 0 if classic else active.any(axis=0)
         learning_seats = int(learners.sum())
         done = rollout.done
         live_steps = ((~np.maximum.accumulate(done, axis=0)) | done).sum()
+        own_decks = rollout.frames[0].public["own_deck"] if self.deck is None else None
         names = self.deck
         if names is None:
-            deck_ids = np.unique(rollout.frames[0].public["own_deck"][learners])
+            deck_ids = np.unique(own_decks[learners])
             names = tuple(self._card_names[i] for i in deck_ids if i)
         out = dict(match_duration_s=float(live_steps / max(1, done.shape[1]) * DECISION_SECONDS),
                    card_plays={name: float(play_counts[self._card_ids[name]] / learning_seats) for name in names})
+        if classic:
+            finished = learners & done.any(axis=0)
+            deck_score, deck_at_cap = {}, {}
+            for deck in CLASSIC6:
+                cards = sorted(self._card_ids[card] for card in CLASSIC_DECKS[deck])
+                seats = (own_decks == cards).all(axis=1)
+                frames = decisions[seats].sum()
+                if frames:
+                    deck_at_cap[deck] = float(cap_by_seat[seats].sum() / frames)
+                completed = finished & seats
+                if rollout.scores is not None and completed.any():
+                    deck_score[deck] = float(rollout.scores[completed].mean())
+            out.update(deck_score=deck_score, deck_at_cap=deck_at_cap)
         plays = int(play_counts.sum())
         if plays:
             out["elixir_at_play"] = elixir_played / plays

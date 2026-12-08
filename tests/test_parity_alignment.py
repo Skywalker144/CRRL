@@ -9,13 +9,13 @@ import numpy as np
 import pytest
 import torch
 
-from splab.config import Config
-from splab.core import returns
-from splab.core.action_space import ActionTree
-from splab.core.trainer import Trainer
-from splab.elo_tracker import _fit, _fit_sparse_bt_elo
-from splab.games.base import Observation, PolicyOutput, Prediction, Transition, frame_rows
-from splab.profiles import load_profile
+from crrl.config import Config
+from crrl.core import returns
+from crrl.core.action_space import ActionTree
+from crrl.core.trainer import Trainer
+from crrl.elo_tracker import _fit, _fit_sparse_bt_elo
+from crrl.games.base import Observation, PolicyOutput, Prediction, Transition, frame_rows
+from crrl.profiles import load_profile
 
 
 def test_event_lambdas_returns_and_config():
@@ -74,7 +74,7 @@ class _ChoiceSession:
 
 
 def test_cr_forced_wait_does_not_dilute_policy_statistics(tmp_path, monkeypatch):
-    from splab.games.cr.adapter import Adapter
+    from crrl.games.cr.adapter import Adapter
 
     class Actor(torch.nn.Module):
         def __init__(self):
@@ -191,7 +191,7 @@ def test_cr_forced_wait_does_not_dilute_policy_statistics(tmp_path, monkeypatch)
 
 
 def test_cr_auxiliary_reference_weights_and_spatial_bce():
-    from splab.games.cr.targets import auxiliary
+    from crrl.games.cr.targets import auxiliary
 
     resource = torch.zeros((1, 3), requires_grad=True)
     classes = [0, 0, 0, 0, 1, 2, 3, 4]

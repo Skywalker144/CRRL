@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 import torch
 
-from splab.games.cr.adapter import Adapter
-from splab.games.cr.arena import DECISION_TICKS
-from splab.games.cr.targets import card_auxiliary
+from crrl.games.cr.adapter import Adapter
+from crrl.games.cr.arena import DECISION_TICKS
+from crrl.games.cr.targets import card_auxiliary
 from test_cr_architectures import POOLS, config
 
 
@@ -21,9 +21,9 @@ def write_header(arena, key, row, value):
 def test_native_numpy_public_card_parity_and_hidden_payload(deck, pool, monkeypatch):
     cfg = config()
     adapter = Adapter(replace(cfg, environment=replace(cfg.environment, deck=deck, pool=pool)), "cpu")
-    monkeypatch.setenv("SPLAB_CR_PACKER", "native")
+    monkeypatch.setenv("CRRL_CR_PACKER", "native")
     with closing(adapter.session(1, 731)) as native:
-        monkeypatch.setenv("SPLAB_CR_PACKER", "numpy")
+        monkeypatch.setenv("CRRL_CR_PACKER", "numpy")
         with closing(adapter.session(1, 731)) as reference:
             arenas = native.arena, reference.arena
             low, high = np.sort(native.arena.get("deck")[1, :2])
@@ -110,6 +110,26 @@ def test_membership_calibration_cycle_mask_and_reduction(k, dtype):
     assert logits.grad[..., 1:].abs().sum() > 0
     assert (logits.grad[..., 0].abs().sum() == 0) == (k == 8)
     assert not logits.grad[:, k:].any()
+
+
+def test_deck_accuracy_tracks_each_reveal_bucket():
+    ids = torch.arange(1, 13)
+    columns = torch.arange(4, 12).expand(6, -1)
+    classes = torch.zeros_like(columns)
+    revealed = torch.zeros_like(columns)
+    logits = torch.zeros(6, 12, 6)
+    for i, count in enumerate((0, 1, 2, 3, 4, 8)):
+        revealed[i, :count] = ids[4:4 + count]
+        if count < 4:
+            logits[i, 4:8 + count, 0] = 10
+    metrics = {}
+    card_auxiliary(logits, columns, classes, revealed, ids, torch.ones_like(ids, dtype=torch.bool), metrics=metrics)
+    expected = {"0": (0.5, 1), "1": (0.625, 1), "2": (0.75, 1), "3": (0.875, 1), "4p": (1.5, 2),
+                "0_3": (2.75, 4), "4_7": (0.5, 1), "8_8": (1.0, 1)}
+    for suffix, (numerator, support) in expected.items():
+        ratio = metrics[f"aux_deck_acc_rev{suffix}"]
+        assert ratio.numerator.item() == numerator
+        assert ratio.support.item() == support
 
 
 @pytest.mark.native_cr

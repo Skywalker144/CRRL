@@ -7,14 +7,15 @@ import numpy as np
 import pytest
 import torch
 
-from splab import elo_tracker, evaluation
-from splab.config import SelfPlay
-from splab.core.league import OpponentPool
-from splab.games.base import MatchResult, Observation, PolicyOutput, Transition
-from splab.games.cr.parallel import OpeningPlan
-from splab.plotting import plot_run
-from splab.provenance import read_json, save, write_json
-from splab.run import evaluate_trainer
+from crrl import elo_tracker, evaluation
+from crrl.config import SelfPlay
+from crrl.core.league import OpponentPool
+from crrl.games.base import MatchResult, Observation, PolicyOutput, Transition
+from crrl.games.cr.catalog import CLASSIC6, CLASSIC_DECKS
+from crrl.games.cr.parallel import OpeningPlan
+from crrl.plotting import plot_run
+from crrl.provenance import read_json, save, write_json
+from crrl.run import evaluate_trainer
 
 
 def test_stratified_history():
@@ -153,6 +154,45 @@ def test_match_keeps_sampling_on_physical_seats_and_reuses_reverse_cache(tmp_pat
     assert len(draws) == 8 and len(list(cache.glob("*.json"))) == 2
 
 
+def test_classic6_matchups_follow_the_first_entrant_across_legs(monkeypatch):
+    class Session:
+        def opening_fingerprint(self):
+            return b"same opening"
+
+        def observe(self):
+            return Observation({"seat": np.arange(4)}, {})
+
+        def step(self, actions):
+            return Transition(np.ones(2, dtype=bool), np.array([1.0, 0.5 + 0.5 * actions[2, 0]]), np.zeros(4))
+
+        def close(self):
+            pass
+
+    a, b = CLASSIC_DECKS["hog-cycle"], CLASSIC_DECKS["log-bait"]
+    monkeypatch.setattr(evaluation, "opening_plan", lambda *args: OpeningPlan((37, 38), ((a, b), (b, a))))
+    monkeypatch.setattr(evaluation, "load_entrant", lambda _, entrant: entrant)
+    adapter = SimpleNamespace(device=torch.device("cpu"), head_names=("cmd",), max_steps=1,
+                              config=SimpleNamespace(environment=SimpleNamespace(deck="classic6")),
+                              act=lambda skill, *_: PolicyOutput(torch.full((2, 1), skill), None, None),
+                              session=lambda *args, **kwargs: Session(), drop_actors=lambda models: None)
+    result = evaluation.match(adapter, 1, 0, pairs=2, seed=8)
+    expected = {
+        "hog-cycle/log-bait": dict(wins=1, draws=1, losses=0),
+        "log-bait/hog-cycle": dict(wins=1, draws=0, losses=1),
+    }
+    assert result == MatchResult(2, 1, 1, expected)
+    swapped = result.reversed()
+    assert swapped == MatchResult(1, 1, 2, {
+        "hog-cycle/log-bait": dict(wins=1, draws=0, losses=1),
+        "log-bait/hog-cycle": dict(wins=0, draws=1, losses=1),
+    })
+    assert swapped == evaluation.match(adapter, 0, 1, pairs=2, seed=8)
+    assert swapped.reversed() == result
+    one = MatchResult(1, 0, 0, {"hog-cycle/log-bait": dict(wins=1, draws=0, losses=0)})
+    assert one.reversed() == MatchResult(0, 0, 1, {"log-bait/hog-cycle": dict(wins=0, draws=0, losses=1)})
+    assert one.reversed().reversed() == one
+
+
 def test_pool_summary_uses_smoothed_played_members(tmp_path):
     pool = OpponentPool(SelfPlay(pfsp_ema_alpha=0.25), tmp_path)
     pool.history = ["a.pt", "b.pt", "unplayed.pt"]
@@ -163,15 +203,15 @@ def test_pool_summary_uses_smoothed_played_members(tmp_path):
     assert pool.summary() == pytest.approx(dict(pfsp_mean=(0.59375 + 0.375) / 2, pfsp_min=0.375))
 
 
-@pytest.mark.parametrize(("mode", "rich"), [("uniform_fsp", False), ("mixed_league", True)])
-def test_dashboard_suite(tmp_path, mode, rich):
+@pytest.mark.parametrize(("mode", "deck", "rich"),
+                         [("uniform_fsp", "xbow", False), ("mixed_league", "pekka-bridge", True)])
+def test_dashboard_suite(tmp_path, mode, deck, rich):
     metrics = dict(loss=0.61, value_bce=0.59, aux_loss=0.35, episodes=8, decisions=2048,
                    sample_seconds=1.8, train_seconds=0.9, entropy_cmd=0.7, anchor_kl=0.02)
     if rich:
         metrics.update(actor_value_bce=0.59, emagnet_kl=0.1, emagnet_kl_cmd=0.05,
                        cond_entropy_cmd=1.0, sgd_completion=0.75, pfsp_mean=0.6, pfsp_score=0.5)
-        from splab.games.cr.catalog import CLASSIC_DECKS
-        cards = CLASSIC_DECKS["xbow"]
+        cards = CLASSIC_DECKS[deck]
         metrics.update(phase="main", card_plays={name: i for i, name in enumerate(cards, 1)},
                        norm_entropy_pos=0.9, aux_cycle_acc=0.8, aux_hand_acc=0.9, aux_elixir_mae=0.7,
                        match_duration_s=178, draw_rate=0.07, elixir_at_play=7.2, active_wait=0.8,
@@ -186,7 +226,7 @@ def test_dashboard_suite(tmp_path, mode, rich):
     update = dict(Bot=dict(wins=3, draws=2, losses=1, score=4 / 6),
                   Initial=dict(wins=1, draws=0, losses=5, score=1 / 6, checkpoint="main/u00000000-id.pt"))
     write_json(tmp_path / "evaluation" / "update-00000002.json", update)
-    write_json(tmp_path / "config.json", dict(environment=dict(deck="xbow"), selfplay=dict(league_mode=mode)))
+    write_json(tmp_path / "config.json", dict(environment=dict(deck=deck), selfplay=dict(league_mode=mode)))
     (tmp_path / "metrics.jsonl").write_text("".join(json.dumps(dict(metrics, update=u)) + "\n" for u in range(1, 15)))
     plot_run(tmp_path)
     assert set(path.name for path in (tmp_path / "plots").glob("*.png")) == {
@@ -196,6 +236,66 @@ def test_dashboard_suite(tmp_path, mode, rich):
         assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
+def test_multideck_dashboard_uses_directed_reports_and_reveal_support(tmp_path, monkeypatch):
+    from crrl import plotting
+
+    write_json(tmp_path / "config.json", {"environment": {"deck": "classic6"}})
+    evaluation_dir = tmp_path / "evaluation"
+    write_json(evaluation_dir / "update-00000003.json", {
+        "ScriptedBot": {"deck_results": {"hog-cycle/log-bait": dict(wins=2, draws=0, losses=0)}},
+    })
+    metrics = tmp_path / "metrics.jsonl"
+    coarse = dict(update=1, aux_deck_acc_rev0_3=0.5, aux_deck_acc_rev4_7=0.7, aux_deck_acc_rev8_8=1.0)
+    metrics.write_text(json.dumps(coarse) + "\n")
+    render = plotting.figure
+    directed = False
+
+    def inspect_figure(path, plot):
+        if path.name != "multideck.png":
+            return
+
+        def check(plt):
+            fig = plot(plt)
+            script, heatmap, score, cap, aux, *_ = fig.axes
+            pending = "等待有向多卡组评测"
+            if directed:
+                assert "第 2 轮 · ScriptedBot" in heatmap.get_title(loc="left")
+                assert len(heatmap.texts) == 36
+                assert heatmap.get_xticklabels()[0].get_text().endswith("58%")
+                assert heatmap.get_yticklabels()[1].get_text().endswith("8%")
+                assert len(script.get_legend().get_texts()) == 6
+                np.testing.assert_allclose([line.get_ydata()[0] for line in script.lines[:6]],
+                                           [1, *([0.5 / 6] * 5)])
+                np.testing.assert_array_equal(score.lines[0].get_ydata(), [0.75])
+                np.testing.assert_array_equal(cap.lines[0].get_ydata(), [0.125])
+                assert len(aux.get_legend().get_texts()) == 5
+            else:
+                assert [text.get_text() for text in script.texts] == [pending]
+                assert [text.get_text() for text in heatmap.texts] == [pending]
+                assert len(aux.get_legend().get_texts()) == 3
+            return fig
+
+        render(path, check)
+
+    monkeypatch.setattr(plotting, "figure", inspect_figure)
+    plot_run(tmp_path)
+    matchup_results = {}
+    for i, own in enumerate(CLASSIC6):
+        for j, enemy in enumerate(CLASSIC6):
+            matchup_results[f"{own}/{enemy}"] = dict(
+                wins=2 * (i == 0), draws=2 * (i > 0 and j == 0), losses=2 * (i > 0 and j > 0))
+    write_json(evaluation_dir / "update-00000002.json", {
+        "OtherBot": {"matchup_results": {"hog-cycle/log-bait": dict(wins=0, draws=0, losses=2)}},
+        "ScriptedBot": {"matchup_results": matchup_results},
+    })
+    fine = dict(update=2, deck_score={"hog-cycle": 0.75}, deck_at_cap={"hog-cycle": 0.125})
+    fine.update({f"aux_deck_acc_rev{suffix}": 0.6 for suffix in ("0", "1", "2", "3", "4p")})
+    metrics.write_text(json.dumps(coarse) + "\n" + json.dumps(fine) + "\n")
+    directed = True
+    plot_run(tmp_path)
+    assert (tmp_path / "plots" / "multideck.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
 def test_evaluation_only_dashboard(tmp_path):
     write_json(elo_tracker.history_path(tmp_path), dict(timeline=[dict(update=0, global_elo=1000.0)]))
     plot_run(tmp_path)
@@ -203,7 +303,7 @@ def test_evaluation_only_dashboard(tmp_path):
 
 
 def test_league_bot_chart_labels_half_draw_score(tmp_path, monkeypatch):
-    from splab import plotting
+    from crrl import plotting
 
     write_json(tmp_path / "evaluation" / "update-00000001.json",
                {"Bot": dict(wins=1, draws=2, losses=1, score=.5)})
@@ -225,7 +325,7 @@ def test_league_bot_chart_labels_half_draw_score(tmp_path, monkeypatch):
 
 
 def test_cr_monitoring_legal_entropy_schedule_and_play_counts():
-    from splab.games.cr.adapter import Adapter
+    from crrl.games.cr.adapter import Adapter
 
     adapter = Adapter.__new__(Adapter)
     adapter.deck = ("Fireball", "Log", "Knight", "Tesla", "Xbow", "Archer", "Skeletons", "IceSpirits")
@@ -258,7 +358,7 @@ def test_cr_monitoring_legal_entropy_schedule_and_play_counts():
 
 
 def test_cr_auxiliary_monitoring():
-    from splab.games.cr.adapter import Adapter
+    from crrl.games.cr.adapter import Adapter
 
     adapter = Adapter.__new__(Adapter)
     adapter.device = "cpu"
@@ -289,8 +389,8 @@ def test_cr_auxiliary_monitoring():
 
 def test_saved_state_allows_observation_cadence_but_guards_semantics(tmp_path):
     from dataclasses import replace
-    from splab.profiles import load_profile
-    from splab.run import saved_state
+    from crrl.profiles import load_profile
+    from crrl.run import saved_state
 
     cfg, _ = load_profile("configs/cr_xbow_v4_pfsp")
     silent = replace(cfg, run=replace(cfg.run, snapshot_every=100, eval_every=0, auto_plot=False))

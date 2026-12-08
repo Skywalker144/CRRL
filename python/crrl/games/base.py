@@ -124,6 +124,7 @@ class RolloutBatch:
     command_targets: np.ndarray | None = None
     selectable: np.ndarray | None = None
     cap_wait_exposure: np.ndarray | None = None
+    scores: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -137,7 +138,7 @@ class MatchResult:
     wins: int
     draws: int
     losses: int
-    deck_results: dict[str, dict[str, int]] | None = None
+    matchup_results: dict[str, dict[str, int]] | None = None
 
     @property
     def games(self) -> int:
@@ -149,14 +150,14 @@ class MatchResult:
 
     def as_dict(self) -> dict:
         result = dict(wins=self.wins, draws=self.draws, losses=self.losses)
-        if self.deck_results is not None:
-            result["deck_results"] = self.deck_results
+        if self.matchup_results is not None:
+            result["matchup_results"] = self.matchup_results
         return result
 
     def reversed(self) -> "MatchResult":
-        results = self.deck_results
+        results = self.matchup_results
         if results is not None:
-            results = {key: dict(wins=row["losses"], draws=row["draws"], losses=row["wins"])
+            results = {"/".join(key.split("/")[::-1]): dict(wins=row["losses"], draws=row["draws"], losses=row["wins"])
                        for key, row in results.items()}
         return MatchResult(self.losses, self.draws, self.wins, results)
 

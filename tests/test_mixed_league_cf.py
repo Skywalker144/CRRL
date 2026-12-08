@@ -10,17 +10,17 @@ import numpy as np
 import pytest
 import torch
 
-from splab import ROOT
-from splab.__main__ import main
-from splab.config import Config
-from splab.core.action_space import ActionTree
-from splab.core.league import MainMixture, MixedLeague, Opponent
-from splab.core.regularizers import command_value_loss, counterfactual_regret
-from splab.core.trainer import Trainer
-from splab.games.base import MatchResult
-from splab.profiles import load_profile
-from splab.provenance import load, read_json, write_json
-from splab.run import run, saved_state
+from crrl import ROOT
+from crrl.__main__ import main
+from crrl.config import Config
+from crrl.core.action_space import ActionTree
+from crrl.core.league import MainMixture, MixedLeague, Opponent
+from crrl.core.regularizers import command_value_loss, counterfactual_regret
+from crrl.core.trainer import Trainer
+from crrl.games.base import MatchResult
+from crrl.profiles import load_profile
+from crrl.provenance import load, read_json, write_json
+from crrl.run import run, saved_state
 
 
 @pytest.mark.parametrize("ratios", [(0.4, 0.35, 0.25), (0, 0.2, 0.8), (1, 0, 0)])
@@ -189,8 +189,8 @@ def test_private_q_cuda_mixed_rollout_and_public_deployment(tmp_path):
     assert all("command_value" not in n and "readout" not in n for n in public["model"])
     readout = "readout.2.weight"
     assert checkpoint["critic"][readout].abs().max() > 0
-    from splab.evaluation import match
-    from splab.games.cr.adapter import Adapter
+    from crrl.evaluation import match
+    from crrl.games.cr.adapter import Adapter
     adapter = Adapter(cfg, "cuda")
     session = adapter.session(1, 91, training=True)
     try:

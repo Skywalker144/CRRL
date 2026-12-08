@@ -171,9 +171,15 @@ def card_auxiliary(logits, columns, classes, revealed, candidate_ids, active, *,
                 aux_cycle_acc=MetricRatio((correct & valid).sum(), valid.sum()),
                 aux_cycle_acc_rev8=MetricRatio((correct & seen_cycle).sum(), seen_cycle.sum()),
             )
-            for low, high in ((0, 3), (4, 7), (8, 8)):
-                support = (revealed_count >= low) & (revealed_count <= high)
-                metrics[f"aux_deck_acc_rev{low}_{high}"] = MetricRatio(
+            buckets = {
+                "0_3": revealed_count <= 3,
+                "4_7": (revealed_count >= 4) & (revealed_count <= 7),
+                "8_8": revealed_count == 8,
+                **{str(r): revealed_count == r for r in range(4)},
+                "4p": revealed_count >= 4,
+            }
+            for suffix, support in buckets.items():
+                metrics[f"aux_deck_acc_rev{suffix}"] = MetricRatio(
                     (deck_correct * support).sum(), support.sum(),
                 )
     return deck_loss, cycle_error

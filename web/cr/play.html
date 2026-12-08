@@ -348,7 +348,7 @@ function applyState(data) {
     $('seat').value = data.human_seat;
     $('sampling').value = data.sampling;
     $('mirror-title').textContent = data.deck_title;
-    document.title = `${title} · CRRL`;
+    document.title = `${data.deck_title} · CRRL`;
     feedbackUntil = 0;
   } else if (data.ended || (selected !== null && state.human.hand[selected] !== data.human.hand[selected])) {
     cancelDrag(true);

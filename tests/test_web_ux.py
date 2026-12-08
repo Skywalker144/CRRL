@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from splab import ROOT
+from crrl import ROOT
 
 
 def _load_module(name, path):
@@ -36,10 +36,10 @@ with play['GameLoop'](runs_folder=Path(sys.argv[2])) as game:
 @pytest.mark.native_cr
 def test_cr_web_paused_boot_metadata_queue_and_2x2_coords(tmp_path):
     import torch
-    from splab.games.cr.arena import Arena
-    from splab.games.cr.catalog import CLASSIC_DECKS, Catalog
+    from crrl.games.cr.arena import Arena
+    from crrl.games.cr.catalog import CLASSIC_DECKS, Catalog
 
-    play = _load_module("splab_cr_web_test", ROOT / "web/cr/play_server.py")
+    play = _load_module("crrl_cr_web_test", ROOT / "web/cr/play_server.py")
     arena = Arena(1, threads=1, fast_headers=True, catalog=Catalog(names=CLASSIC_DECKS["xbow"]))
     try:
         match = play.Match(arena, None, torch.device("cpu"), tmp_path)
@@ -113,25 +113,27 @@ def test_cr_web_paused_boot_metadata_queue_and_2x2_coords(tmp_path):
 
 
 @pytest.mark.native_cr
-def test_web_loads_current_checkpoint_with_new_observation_contract(tmp_path):
+@pytest.mark.parametrize("kind", ("crrl-policy", "splab-policy"))
+def test_web_loads_compatible_checkpoint(tmp_path, kind):
     from contextlib import closing
     from dataclasses import replace
 
     import torch
 
-    from splab.core.trainer import Trainer
-    from splab.games.cr.arena import Arena
-    from splab.games.cr.catalog import CLASSIC_DECKS, Catalog
-    from splab.provenance import save, write_json
+    from crrl.core.trainer import Trainer
+    from crrl.games.cr.arena import Arena
+    from crrl.games.cr.catalog import CLASSIC_DECKS, Catalog
+    from crrl.provenance import save, write_json
     from test_cr_architectures import config
 
-    play = _load_module("splab_cr_web_checkpoint_test", ROOT / "web/cr/play_server.py")
+    play = _load_module("crrl_cr_web_checkpoint_test", ROOT / "web/cr/play_server.py")
     cfg = config()
     cfg = replace(cfg, environment=replace(cfg.environment, deck="classic6"))
     run = tmp_path / "run"
     checkpoint = run / "latest.pt"
     with closing(Trainer(cfg, tmp_path / "trainer")) as trainer:
         policy = trainer.policy()
+        policy["kind"] = kind
         policy["identity"] = {**policy["identity"], "deal_version": 2}
         save(checkpoint, policy)
         write_json(run / "config.json", cfg.serializable())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Profile CUDA learner updates. Run with the SPLab pytorch environment."""
+"""Profile CUDA learner updates. Run with the CRRL pytorch environment."""
 
 import argparse
 from collections import Counter
@@ -20,11 +20,11 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
-from splab.core.league import MixedLeague
-from splab.core.trainer import Trainer
-from splab.profiles import load_profile
-from splab.provenance import append_metric, snapshot_source, write_json
-from splab.run import limit_cuda_allocator, run
+from crrl.core.league import MixedLeague
+from crrl.core.trainer import Trainer
+from crrl.profiles import load_profile
+from crrl.provenance import append_metric, snapshot_source, write_json
+from crrl.run import limit_cuda_allocator, run
 
 
 class PhaseClock:
@@ -161,8 +161,8 @@ def probes(trainer, clock, steps, detailed, *, wrap_train=True):
                 return call
             install(torch, "as_tensor", transfer)
             install(torch.Tensor, "to", transfer)
-            from splab.games.cr.actor import Packet
-            from splab.games.cr.targets import LeagueTargets
+            from crrl.games.cr.actor import Packet
+            from crrl.games.cr.targets import LeagueTargets
             install(LeagueTargets, "targets", timed("gae_prepare"))
             install(Packet, "write", timed("h2d_copy"))
         yield

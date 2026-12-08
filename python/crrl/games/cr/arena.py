@@ -122,7 +122,7 @@ class Arena:
         self.audited_ids = np.array(sorted(self.v.card_id(name) + 1 for name in catalog.audited_names))
         self.log = np.zeros((self.b, 2, MAX_EVENTS, len(EVENT)), np.int16)
 
-        backend = os.environ.get("SPLAB_CR_PACKER", "auto")
+        backend = os.environ.get("CRRL_CR_PACKER", "auto")
         if backend not in ("auto", "numpy", "native"):
             raise ValueError(f"unknown observation packer {backend}")
         self.native_packing = _packing is not None and backend != "numpy"

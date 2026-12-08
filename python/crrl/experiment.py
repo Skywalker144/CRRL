@@ -29,7 +29,7 @@ SLOT = re.compile(rf"(?:ssh://(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*):)?(?P<gpu>{CUD
 
 
 def arm_launch(slot, args, work_dir):
-    command = [sys.executable, "-m", "splab", *args]
+    command = [sys.executable, "-m", "crrl", *args]
     env = os.environ.copy()
     if slot is None:
         return command, env, None

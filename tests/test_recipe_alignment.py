@@ -9,12 +9,12 @@ import pytest
 import torch
 from torch import nn
 
-from splab.config import Config, Environment, Network, Run, SelfPlay, Train
-from splab.core.action_space import ActionTree, Head
-from splab.core.schedules import KLAdaptiveLR
-from splab.core.trainer import Trainer
-from splab.games.base import Observation, Prediction, RolloutBatch
-from splab.profiles import load_profile
+from crrl.config import Config, Environment, Network, Run, SelfPlay, Train
+from crrl.core.action_space import ActionTree, Head
+from crrl.core.schedules import KLAdaptiveLR
+from crrl.core.trainer import Trainer
+from crrl.games.base import Observation, Prediction, RolloutBatch
+from crrl.profiles import load_profile
 
 
 def test_calibrated_profiles():
@@ -208,8 +208,8 @@ def test_uniform_magnet_warmup_and_shaping_schedule(tmp_path):
 
 
 def test_cr_prior_and_slot_floor_anneal():
-    from splab.games.cr.adapter import Adapter
-    from splab.games.cr.architectures import BattleNetV4
+    from crrl.games.cr.adapter import Adapter
+    from crrl.games.cr.architectures import BattleNetV4
 
     adapter = object.__new__(Adapter)
     adapter.config, _ = load_profile("configs/cr_xbow_emagnet")

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .games.cr.catalog import CLASSIC6
 from .provenance import atomic, read_json
 
 CANVAS = "#1e2127"
@@ -17,6 +18,10 @@ GRID = "#3b4250"
 REFERENCE = "#768398"
 LEGEND_BG = "#21252b"
 COLORS = ("#61afef", "#98c379", "#e5c07b", "#e06c75", "#c678dd", "#56b6c2", "#d19a66", "#a3a9f5")
+DECK_LABELS = {
+    "hog-cycle": "2.6 野猪", "log-bait": "自闭飞桶", "xbow": "2.9 速弩",
+    "pekka-bridge": "皮卡槌", "golem-night-witch": "石头暗夜", "lava-balloon": "狗球",
+}
 
 
 def pyplot():
@@ -171,12 +176,14 @@ def _series(ax, title, data, keys, *, normalized=False, percent=False, fmt=None,
     return second
 
 
-def _grid_figure(plt, rows_n, cols_n, title, status, *, cell_w=4.7, cell_h=3.2):
+def _grid_figure(plt, rows_n, cols_n, title, status, *, cell_w=4.7, cell_h=3.2, mosaic=None):
     height = rows_n * cell_h
     fig = plt.figure(figsize=(cols_n * cell_w, height + 0.85), layout="constrained")
     header, body = fig.subfigures(2, 1, height_ratios=(0.82, height))
     header.text(0.5, 0.68, title, ha="center", va="center", fontsize=17, color=TITLE, fontweight="bold")
     header.text(0.5, 0.22, status, ha="center", va="center", fontsize=10, color=FOREGROUND)
+    if mosaic is not None:
+        return fig, body.subplot_mosaic(mosaic)
     axes = body.subplots(rows_n, cols_n, squeeze=False)
     return fig, axes.ravel()
 
@@ -232,10 +239,9 @@ def _evaluation_reports(output):
             for path in sorted((output / "evaluation").glob("update-*.json"))]
 
 
-def plot_evaluation(output, cfg, rows, main_rows):
+def plot_evaluation(output, cfg, rows, main_rows, reports):
     from matplotlib.ticker import PercentFormatter
 
-    reports = _evaluation_reports(output)
     path = output / "evaluation" / "elo_history.json"
     if not reports and not path.is_file():
         return
@@ -312,6 +318,99 @@ def plot_evaluation(output, cfg, rows, main_rows):
 
 def _has(rows, *keys):
     return any(row.get(key) is not None for row in rows for key in keys)
+
+
+def _matchup_matrix(results):
+    matrix = np.full((len(CLASSIC6), len(CLASSIC6)), np.nan)
+    for i, own in enumerate(CLASSIC6):
+        for j, enemy in enumerate(CLASSIC6):
+            if row := results.get(f"{own}/{enemy}"):
+                games = row["wins"] + row["draws"] + row["losses"]
+                if games:
+                    matrix[i, j] = (row["wins"] + 0.5 * row["draws"]) / games
+    return matrix
+
+
+def _matchup_heatmap(fig, ax, latest, pending):
+    from matplotlib.colors import LinearSegmentedColormap
+    from matplotlib.ticker import PercentFormatter
+
+    title = "有向对局得分矩阵"
+    if latest is None:
+        ax.set_title(title, loc="left", fontsize=11, fontweight="semibold")
+        ax.set_axis_off()
+        ax.text(0.5, 0.5, pending, ha="center", va="center", color=REFERENCE, transform=ax.transAxes)
+        return
+    update, name, values = latest
+    matrix = np.ma.masked_invalid(values)
+    ax.set_title(f"{title} · 第 {update:,} 轮 · {name}", loc="left", fontsize=11, fontweight="semibold")
+    cmap = LinearSegmentedColormap.from_list("matchup_score", ("#a14550", BACKGROUND, "#3f765b"))
+    cmap.set_bad(CANVAS)
+    heat = ax.imshow(matrix, vmin=0, vmax=1, cmap=cmap, aspect="auto", interpolation="nearest")
+    scale = fig.colorbar(heat, ax=ax, pad=0.02, format=PercentFormatter(1.0))
+    scale.set_ticks((0.0, 0.25, 0.5, 0.75, 1.0))
+    ax.grid(False)
+    labels = [DECK_LABELS[deck] for deck in CLASSIC6]
+
+    def mean_label(mean):
+        return "—" if np.ma.is_masked(mean) else f"{mean:.0%}"
+
+    ax.set_xticks(range(len(labels)), [f"{label}\n{mean_label(mean)}" for label, mean in
+                                      zip(labels, matrix.mean(axis=0), strict=True)])
+    ax.set_yticks(range(len(labels)), [f"{label}  {mean_label(mean)}" for label, mean in
+                                      zip(labels, matrix.mean(axis=1), strict=True)])
+    ax.set_xlabel("对手卡组 · 列均分")
+    ax.set_ylabel("我方卡组 · 行均分")
+    for (i, j), value in np.ndenumerate(values):
+        if np.isfinite(value):
+            ax.text(j, i, f"{value:.0%}", ha="center", va="center", color="#f0f2f6")
+
+
+def plot_multideck(output, cfg, rows, main_rows, reports):
+    latest = None
+    script_rows = []
+    for update, report in reports:
+        directed = {name: row for name, row in report.items() if row.get("matchup_results")}
+        scripts = [name for name, row in directed.items() if "checkpoint" not in row]
+        script = "ScriptedBot" if "ScriptedBot" in scripts else next(iter(scripts), None)
+        if script is not None:
+            matrix = _matchup_matrix(directed[script]["matchup_results"])
+            scores = {deck: float(row.mean()) for deck, row in zip(CLASSIC6, matrix, strict=True)
+                      if np.isfinite(row).all()}
+            script_rows.append({"update": update, **scores})
+            latest = update, script, matrix
+        elif directed:
+            name, row = next(iter(directed.items()))
+            latest = update, name, _matchup_matrix(row["matchup_results"])
+    if ((cfg.get("environment") or {}).get("deck") != "classic6"
+            and latest is None and not _has(rows, "deck_score", "deck_at_cap")):
+        return
+    status = _status_line(cfg, rows or [{"update": reports[-1][0] if reports else 0}], main_rows)
+    keys = tuple((deck, DECK_LABELS[deck]) for deck in CLASSIC6)
+    fine = tuple((f"aux_deck_acc_rev{suffix}", label) for suffix, label in
+                 (("0", "0 张"), ("1", "1 张"), ("2", "2 张"), ("3", "3 张"), ("4p", "≥4 张")))
+    coarse = (("aux_deck_acc_rev0_3", "0–3 张"), ("aux_deck_acc_rev4_7", "4–7 张"),
+              ("aux_deck_acc_rev8_8", "8 张"))
+    aux = fine if _has(main_rows, *(key for key, _ in fine)) else coarse
+    pending = "等待有向多卡组评测"
+
+    def plot(plt):
+        fig, ax = _grid_figure(plt, 2, 3, "多卡组评测与训练诊断", status, cell_w=5.2, cell_h=4.1,
+                               mosaic=(("script", "matrix", "matrix"), ("score", "cap", "aux")))
+        _series(ax["script"], "分卡组对固定脚本得分率", script_rows, keys, normalized=True,
+                pending="等待覆盖全部对手卡组的脚本评测" if script_rows else pending)
+        _matchup_heatmap(fig, ax["matrix"], latest, pending)
+        for panel, metric, title in (("score", "deck_score", "自博弈分卡组得分率"),
+                                     ("cap", "deck_at_cap", "自博弈分卡组满费率")):
+            data = [{"update": row["update"], **(row.get(metric) or {})} for row in main_rows]
+            _series(ax[panel], title, data, keys, normalized=True)
+        for panel in ("script", "score"):
+            if ax[panel].lines:
+                ax[panel].axhline(0.5, ls="--", c=REFERENCE, lw=1.0)
+        _series(ax["aux"], "敌方卡组识别精度 · 按已亮牌数", main_rows, aux, normalized=True)
+        return fig
+
+    figure(output / "plots" / "multideck.png", plot)
 
 
 def plot_training(output, rows, cfg, status, role_tag):
@@ -403,7 +502,9 @@ def plot_run(output):
     cfg = _load_config(output)
     has_phases = any("phase" in r for r in rows)
     main_rows = ([r for r in rows if r.get("phase") == "main"] if has_phases else rows) or rows
-    plot_evaluation(output, cfg, rows, main_rows)
+    reports = _evaluation_reports(output)
+    plot_evaluation(output, cfg, rows, main_rows, reports)
+    plot_multideck(output, cfg, rows, main_rows, reports)
     if not rows:
         return
     status = _status_line(cfg, rows, main_rows)

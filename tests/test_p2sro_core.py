@@ -3,10 +3,10 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from splab.config import Config, Environment, Network, Run, SelfPlay, Train
-from splab.core.p2sro import P2SRORunner
-from splab.games.base import MatchResult
-from splab.provenance import load, read_json
+from crrl.config import Config, Environment, Network, Run, SelfPlay, Train
+from crrl.core.p2sro import P2SRORunner
+from crrl.games.base import MatchResult
+from crrl.provenance import load, read_json
 
 
 class RPS:

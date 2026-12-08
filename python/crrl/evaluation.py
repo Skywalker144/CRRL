@@ -1,5 +1,6 @@
 """Side-balanced native matches, content-addressed caching and meta-strategies."""
 
+from collections import defaultdict
 from contextlib import ExitStack, closing
 from itertools import combinations
 import hashlib
@@ -33,7 +34,7 @@ def load_entrant(adapter, entrant):
 
 def _cache_entrant(entrant, files):
     if isinstance(entrant, str) and entrant.startswith("bot:"):
-        module = {"bot:ScriptedBot": "crforge_env.scripted", "bot:PekkaBot": "splab.games.cr.pekka_bot"}.get(entrant)
+        module = {"bot:ScriptedBot": "crforge_env.scripted", "bot:PekkaBot": "crrl.games.cr.pekka_bot"}.get(entrant)
         if module is None:
             raise ValueError(f"Unknown CR bot {entrant!r}")
         return f"{entrant}:{digest(Path(find_spec(module).origin))}", entrant
@@ -61,7 +62,7 @@ def match(adapter, left, right, *, pairs: int, seed: int, temperature: float = 1
             if all(block):
                 reverse_cache = block[0] > block[1]
                 identity = dict(entrants=sorted(block), runtime=adapter.evaluation_identity(), pairs=pairs,
-                                seed=seed, temperature=temperature, opening=vars(opening), version=4)
+                                seed=seed, temperature=temperature, opening=vars(opening), version=5)
                 key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
                 cache_file = cache / f"{key}.json"
                 if cache_file.is_file():
@@ -124,10 +125,13 @@ def match(adapter, left, right, *, pairs: int, seed: int, temperature: float = 1
     breakdown = None
     if adapter.config.environment.deck == "classic6":
         names = {CLASSIC_DECKS[name]: name for name in CLASSIC6}
-        ordered = [(names[left], names[right]) for left, right in opening.decks]
-        breakdown = {f"{left}/{right}": _outcomes(scores[:, [key == (left, right) for key in ordered]])
-                     for left, right in sorted(set(ordered))}
-    result = MatchResult(**counts, deck_results=breakdown)
+        by_matchup = defaultdict(list)
+        for (seat0, seat1), leg0, leg1 in zip(opening.decks, *legs, strict=True):
+            a, b = names[seat0], names[seat1]
+            by_matchup[f"{a}/{b}"].append(leg0)
+            by_matchup[f"{b}/{a}"].append(leg1)
+        breakdown = {key: _outcomes(np.asarray(by_matchup[key])) for key in sorted(by_matchup)}
+    result = MatchResult(**counts, matchup_results=breakdown)
     if cache_file is not None:
         write_json(cache_file, (result.reversed() if reverse_cache else result).as_dict())
     return result

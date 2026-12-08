@@ -7,16 +7,16 @@ import numpy as np
 import pytest
 import torch
 
-from splab.config import Config, Environment, Network, Run, SelfPlay, Train
-from splab.core.trainer import Trainer
-from splab.evaluation import load_entrant, match
-from splab.games.cr.actor import Actor, policy_step
-from splab.games.cr.adapter import Adapter, compact_entities, make_model, tensors
-from splab.games.cr.arena import ENTITY, GAME_SCALARS
-from splab.games.cr.catalog import FIELDS
-from splab.games.cr.parallel import opening_plan
-from splab.profiles import load_profile
-from splab.provenance import save
+from crrl.config import Config, Environment, Network, Run, SelfPlay, Train
+from crrl.core.trainer import Trainer, verify_policy
+from crrl.evaluation import load_entrant, match
+from crrl.games.cr.actor import Actor, policy_step
+from crrl.games.cr.adapter import Adapter, compact_entities, make_model, tensors
+from crrl.games.cr.arena import ENTITY, GAME_SCALARS
+from crrl.games.cr.catalog import CLASSIC6, CLASSIC_DECKS, FIELDS
+from crrl.games.cr.parallel import opening_plan
+from crrl.profiles import load_profile
+from crrl.provenance import load, read_json, save
 
 POOLS = (("xbow", "full112"), ("classic6", "full112"),
          ("random", "classic32"), ("random", "full112"))
@@ -194,23 +194,32 @@ def test_policy_match_across_pools(tmp_path):
     cfg = config("cuda")
     mixed = replace(cfg, environment=replace(cfg.environment, deck="classic6"))
     with closing(Trainer(cfg, tmp_path / "mirror")) as a, closing(Trainer(mixed, tmp_path / "mixed")) as b:
-        result = match(b.adapter, a.policy(), b.policy(), pairs=1, seed=731)
+        seed = 731
+        result = match(b.adapter, a.policy(), b.policy(), pairs=1, seed=seed)
+        decks = {CLASSIC_DECKS[name]: name for name in CLASSIC6}
+        (blue_cards, red_cards), = opening_plan(b.adapter, 1, seed).decks
+        blue, red = decks[blue_cards], decks[red_cards]
         assert result.games == 2
-        assert len(result.deck_results) == 1
-        assert sum(next(iter(result.deck_results.values())).values()) == 2
+        expected = {f"{blue}/{red}": 2} if blue == red else {f"{blue}/{red}": 1, f"{red}/{blue}": 1}
+        assert {key: sum(row.values()) for key, row in result.matchup_results.items()} == expected
 
 
 @pytest.mark.native_cr
 def test_cli_weights_initialize_across_pools_and_resume_rejects_changed_deal(tmp_path, capsys):
-    from splab.__main__ import main
-    from splab.provenance import load
+    from crrl.__main__ import main
 
     cfg, _ = load_profile("configs/cr_xbow_v4_pfsp")
     cfg = replace(cfg, run=replace(cfg.run, device="cpu"))
     path = tmp_path / "xbow.pt"
     with closing(Trainer(cfg, tmp_path / "source")) as source:
         policy = source.policy()
-        save(path, policy)
+        assert policy["kind"] == "crrl-policy"
+        assert verify_policy(policy, source.adapter) == cfg
+        legacy = dict(policy, kind="splab-policy")
+        assert verify_policy(legacy, source.adapter) == cfg
+        with pytest.raises(ValueError, match="Expected a current CRRL policy checkpoint"):
+            verify_policy(dict(policy, kind="other-policy"), source.adapter)
+        save(path, legacy)
     run_dir = tmp_path / "classic6"
     common = ["run", "--run-dir", str(run_dir), "--device", "cpu", "--updates", "0", "--config"]
     assert main([*common, "configs/cr_classic6_v4_pfsp", "--weights", str(path)]) == 0
@@ -218,6 +227,15 @@ def test_cli_weights_initialize_across_pools_and_resume_rejects_changed_deal(tmp
     assert result["identity"]["deck"] == "classic6"
     assert result["model_identity"] == policy["model_identity"]
     torch.testing.assert_close(result["model"], policy["model"])
+    state_path = run_dir / read_json(run_dir / "state.json")["checkpoint"]
+    state = load(state_path)
+    save(state_path, dict(state, policy=dict(state["policy"], kind=legacy["kind"])))
+    assert main([*common, "configs/cr_classic6_v4_pfsp", "--resume"]) == 0
+    resumed = load(run_dir / "latest.pt")
+    assert resumed["kind"] == "crrl-policy"
+    assert load(state_path)["policy"]["kind"] == legacy["kind"]
+    assert load(path)["kind"] == legacy["kind"]
+    torch.testing.assert_close(resumed["model"], result["model"])
     with pytest.raises(SystemExit) as error:
         main([*common, "configs/cr_xbow_v4_pfsp", "--resume"])
     assert error.value.code == 1 and "configuration differs" in capsys.readouterr().err

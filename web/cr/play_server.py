@@ -23,17 +23,17 @@ from uuid import uuid4
 
 import numpy as np
 import torch
-from splab import ROOT
-from splab.config import Config
-from splab.core.trainer import CHECKPOINT_VERSION
-from splab.games.cr.actor import sample_cdf
-from splab.games.cr.adapter import arena_identity, make_model, model_inputs, tensors
-from splab.games.cr.arena import Arena
-from splab.games.cr.catalog import CLASSIC_DECKS, Catalog
-from splab.games.cr.parallel import deal_plan
-from splab.games.cr.replays import visible_frame, write_replay
-from splab.games.cr.runtime import prepare_runtime
-from splab.provenance import read_json
+from crrl import ROOT
+from crrl.config import Config
+from crrl.core.trainer import CHECKPOINT_VERSION, POLICY_KINDS
+from crrl.games.cr.actor import sample_cdf
+from crrl.games.cr.adapter import arena_identity, make_model, model_inputs, tensors
+from crrl.games.cr.arena import Arena
+from crrl.games.cr.catalog import CLASSIC_DECKS, Catalog
+from crrl.games.cr.parallel import deal_plan
+from crrl.games.cr.replays import visible_frame, write_replay
+from crrl.games.cr.runtime import prepare_runtime
+from crrl.provenance import read_json
 
 DATA = ROOT / "data"
 REPLAY_DIR = DATA / "human" / "cr" / "replays"
@@ -42,7 +42,7 @@ DECK = CLASSIC_DECKS["pekka-bridge"]
 
 def bots():
     from crforge_env.scripted import ScriptedBot
-    from splab.games.cr.pekka_bot import PekkaBot
+    from crrl.games.cr.pekka_bot import PekkaBot
     return {"PekkaBot": PekkaBot, "ScriptedBot": ScriptedBot}
 
 
@@ -288,8 +288,8 @@ class Match:
                 raise ValueError("PekkaBot requires its bridge-spam deck")
             return self.arena, bots()[opponent]().bind(self.arena.v), None, None
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        if checkpoint.get("version") != CHECKPOINT_VERSION or checkpoint.get("kind") != "splab-policy":
-            raise ValueError("Expected a SPLab policy checkpoint")
+        if checkpoint.get("version") != CHECKPOINT_VERSION or checkpoint.get("kind") not in POLICY_KINDS:
+            raise ValueError("Expected a CRRL policy checkpoint")
         config = Config.from_dict(checkpoint["config"])
         if checkpoint["signature"] != config.signature():
             raise ValueError("Play requires a valid CR M1 checkpoint")

@@ -1,6 +1,6 @@
-# SPLab 工作约定
+# CRRL 工作约定
 
-SPLab 是扁平单主线的 Clash Royale 自博弈强化学习仓库。项目路径、构建、测试和运行命令均以仓库根目录为基准。
+CRRL 是扁平单主线的 Clash Royale 自博弈强化学习仓库。项目路径、构建、测试和运行命令均以仓库根目录为基准。
 
 - 开始前阅读 [RULES.md](RULES.md) 和 [README.md](README.md) 的任务路由，按需查看相关文档和源码。
 - 默认使用 Conda `pytorch` 环境。非交互命令使用 `conda run -n pytorch python`，除非仓库或用户另有指定。
