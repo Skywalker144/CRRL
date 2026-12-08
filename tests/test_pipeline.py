@@ -64,6 +64,9 @@ def test_compact_cr_learner_keeps_masked_policy_and_gradients():
 
     before, grads = evaluate(full)
     after, short_grads = evaluate(short)
+    prepared, prepared_grads = evaluate(model.prepare_inputs(short))
+    torch.testing.assert_close(after, prepared, atol=0, rtol=0)
+    torch.testing.assert_close(short_grads, prepared_grads, atol=0, rtol=0)
     torch.testing.assert_close(before, after, atol=3e-6, rtol=3e-5)
     torch.testing.assert_close(grads, short_grads, atol=3e-6, rtol=3e-5)
     # A sparse late ID still contributes to the grid beyond the 48 attention slots.
@@ -243,3 +246,112 @@ def test_cr_rollout_metrics_and_dashboards(tmp_path):
     for name in ("training.png", "tactics.png", "league.png"):
         path = out / "plots" / name
         assert path.is_file() and path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_native_mask_packing_matches_strided_numpy():
+    from crrl.games.cr import _packing
+
+    rng = np.random.default_rng(91)
+    # Non-contiguous simulator rows, including an empty slot and a single edge bit.
+    raw = rng.integers(0, 2, (8, 4, 32, 21), dtype=np.uint8)[..., 1:19]
+    raw[:, 1] = 0
+    raw[:, 1, 31, 17] = 1
+    raw[:, 2] = 0
+    flips = np.repeat([False, True], 4)
+    snapped = rng.integers(2, size=(8, 4)).astype(bool)
+    snapped[-2:, 1] = True
+    packed, playable = _packing.masks(raw, flips, snapped)
+    expected = raw.copy()
+    for b in np.flatnonzero(flips):
+        for slot in range(4):
+            shift = (1 if b % 2 else -1) * snapped[b, slot]
+            expected[b, slot] = np.roll(raw[b, slot, :, ::-1], shift, axis=-1)
+    np.testing.assert_array_equal(playable, expected.any(axis=(2, 3)))
+    np.testing.assert_array_equal(packed, np.packbits(expected.reshape(8, 4, 576), axis=-1, bitorder="little"))
+    for invalid in (raw.view(np.int8), raw[:, :3], raw[..., ::-1]):
+        with pytest.raises(ValueError):
+            _packing.masks(invalid, flips, snapped)
+
+
+def test_native_unit_targets_match_numpy_power_and_heat():
+    from types import SimpleNamespace
+    from crrl.games.cr import _packing
+    from crrl.games.cr.targets import LeagueTargets
+
+    rng = np.random.default_rng(9)
+    target = LeagueTargets.__new__(LeagueTargets)
+    target.role = np.array([-1, 1, 0, 2], dtype=np.int8)
+    target.cost = np.array([1.7, .45, 3., 1.33], dtype=np.float32)
+    keys = ("present", "kind", "side", "flags", "row", "hp", "max_hp", "x", "y")
+    bounds = [(0, 2), (1, 4), (-1, 3), (0, 4), (-1, 4), (-5, 9500), (0, 7000), (-1000, 19001), (-1000, 33001)]
+    source = [rng.integers(lo, hi, (5, 256), dtype=np.int32)[:, ::2] for lo, hi in bounds]
+    # Two co-located live buildings at the board corner, including zero max HP.
+    for field, value in zip(source, (1, 2, 0, 2, 2, 5, 0, 18000, 32000), strict=True):
+        field[0, :2] = value
+    fields = {"entity.present" if k == "present" else f"entity.{k}.true": v for k, v in zip(keys, source)}
+    arena = SimpleNamespace(b=10, flips=rng.integers(2, size=10).astype(bool), training_entities=fields,
+                            s=SimpleNamespace(kinds={"character": 1, "building": 2}, flags={"alive": 2}))
+    for flip in (arena.flips, ~arena.flips):
+        arena.flips = flip
+        expected = target.numpy_unit_targets(arena)
+        actual = _packing.unit_targets(tuple(source), flip, target.cost, target.role, 1, 2, 2)
+        for ref, got in zip(expected, actual, strict=True):
+            assert got.dtype == ref.dtype
+            np.testing.assert_array_equal(got, ref)
+    source[4][0, 0] = len(target.role)
+    with pytest.raises(ValueError, match="vocabulary"):
+        _packing.unit_targets(tuple(source), flip, target.cost, target.role, 1, 2, 2)
+    with pytest.raises(ValueError, match="layout"):
+        _packing.unit_targets(tuple(source), flip[:-1], target.cost, target.role, 1, 2, 2)
+
+
+@pytest.mark.native_cr
+def test_paired_native_openings_and_worker_counts_agree():
+    from crrl.games.cr.adapter import Adapter
+    from crrl.games.cr.parallel import OpeningPlan, opening_plan
+    from crrl.profiles import load_profile
+
+    cfg, _ = load_profile("configs/checks/cr_smoke")
+    cfg = replace(cfg, environment=replace(cfg.environment, deck="classic6", threads=1))
+    a = Adapter(cfg, "cpu")
+    b = Adapter(replace(cfg, environment=replace(cfg.environment, threads=4)), "cpu")
+    opening = opening_plan(a, 3, 93)
+    both = OpeningPlan(opening.seeds * 2, opening.decks * 2)
+    with closing(a.session(3, 93, opening=opening)) as old, closing(b.session(6, 93, opening=both)) as merged:
+        merged.check_paired_opening()
+        for _ in range(50):
+            public = old.observe().public
+            for k, value in merged.observe().public.items():
+                np.testing.assert_array_equal(value, np.concatenate((public[k], public[k])), err_msg=k)
+            orders = old.bot("ScriptedBot", public, np.arange(6))
+            small = old.step(orders)
+            large = merged.step(np.tile(orders, (2, 1)))
+            np.testing.assert_array_equal(large.done, np.tile(small.done, 2))
+            np.testing.assert_array_equal(large.score, np.tile(small.score, 2))
+        merged.reset_episode(93, shaping=False, opening=both)
+        merged.check_paired_opening()
+
+
+@pytest.mark.native_cr
+def test_compiled_packing_matches_numpy_through_rollout(tmp_path, monkeypatch):
+    from crrl.core.trainer import Trainer
+    from crrl.profiles import load_profile
+
+    cfg, _ = load_profile("configs/checks/cr_smoke")
+    cfg = replace(cfg, environment=replace(cfg.environment, games=1),
+                  train=replace(cfg.train, shape_weight=.15, auxiliary_weight=.1),
+                  run=replace(cfg.run, device="cpu"))
+    batches = []
+    for backend in ("numpy", "native"):
+        monkeypatch.setenv("CRRL_CR_PACKER", backend)
+        with closing(Trainer(cfg, tmp_path / backend)) as trainer:
+            batch, aux = trainer.collect()
+            batches.append((batch, aux))
+    (old, old_aux), (new, new_aux) = batches
+    for key in ("actions", "logp", "values", "advantage", "targets", "shape_targets", "done", "active", "scores"):
+        np.testing.assert_array_equal(getattr(new, key), getattr(old, key), err_msg=key)
+    for key in old_aux:
+        np.testing.assert_array_equal(new_aux[key], old_aux[key], err_msg=key)
+    for original, compiled in zip(old.frames, new.frames, strict=True):
+        for key in original.public:
+            np.testing.assert_array_equal(compiled.public[key], original.public[key], err_msg=key)
