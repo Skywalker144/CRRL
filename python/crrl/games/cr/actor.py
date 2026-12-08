@@ -69,7 +69,7 @@ class Packet:
         self.uniforms = self.fields.pop("uniforms")
         self.graph = None
 
-    def write(self, z, u):
+    def write(self, z, u, *, seats=None):
         rows = len(u)
         for k, v in z.items():
             dest = self.arrays[k]
@@ -77,8 +77,11 @@ class Packet:
                 n = v.shape[2]
                 dest[:, :, n:] = 0
                 dest = dest[:, :, :n]
-            dest[:rows] = v
-            dest[rows:] = v[-1:]
+            if seats is None:
+                dest[:rows] = v
+            else:
+                np.take(v, seats, axis=0, out=dest[:rows], mode="clip")
+            dest[rows:] = dest[rows - 1:rows]
         self.arrays["uniforms"][:rows] = u
         self.arrays["uniforms"][rows:] = 0
         self.gpu.copy_(self.host, non_blocking=True)
@@ -96,8 +99,10 @@ class Actor:
         self.packets = {}
         self.capture_s = 0.0
 
-    def __call__(self, z, u, *, padded_rows=None):
+    def __call__(self, z, u, *, padded_rows=None, seats=None):
         if self.device.type == "cpu":
+            if seats is not None:
+                z = {key: value[seats] for key, value in z.items()}
             return policy_step(self.model, {k: torch.from_numpy(v) for k, v in z.items()},
                                torch.from_numpy(u), self.bf16)
         n = z["events"].shape[2]
@@ -107,7 +112,7 @@ class Actor:
         if key not in self.packets:
             self.packets[key] = Packet(z, u, bucket, rows, self.device)
         p = self.packets[key]
-        p.write(z, u)
+        p.write(z, u, seats=seats)
         if not self.graphs:
             return tuple(x[:len(u)] for x in policy_step(self.model, p.fields, p.uniforms, self.bf16))
         if p.graph is None:
