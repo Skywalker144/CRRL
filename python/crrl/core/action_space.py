@@ -158,10 +158,12 @@ class ActionTree:
             shares.append(weight.sum(-1))
         return tuple(expected), tuple(shares)
 
-    def entropy(self, *, detach_weights=False) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
-        return self.expected_heads((categorical_entropy(self.cmd), *(
-            categorical_entropy(h.logits) for h in self.heads
-        )), detach_weights=detach_weights)
+    def conditional_entropies(self) -> tuple[Tensor, ...]:
+        return tuple(categorical_entropy(head.logits) for head in self.heads)
+
+    def entropy(self, *, detach_weights=False, conditional=None) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
+        conditional = self.conditional_entropies() if conditional is None else conditional
+        return self.expected_heads((categorical_entropy(self.cmd), *conditional), detach_weights=detach_weights)
 
     def conditional_joint(self) -> Tensor:
         """Enumerate only the sub-head dimensions, keeping command as an axis."""
