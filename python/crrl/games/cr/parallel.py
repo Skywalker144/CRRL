@@ -106,9 +106,19 @@ class ArenaSession:
         self.cap_duration = (np.zeros(arena.b, dtype=np.float32)
                              if self.training and config.train.cap_wait_cost_per_second else None)
 
-    def opening_fingerprint(self):
+    def opening_fingerprint(self, start=0, stop=None):
+        arena = self.arena
+        rows = slice(2 * start, None if stop is None else 2 * stop)
         fields = ("deck", "hand_card", "queue", "next_card", "hand_cost", "hand_pending")
-        return tuple(self.arena.get(key).tobytes() for key in fields) + (self.arena.v.masks.tobytes(),)
+        return tuple(arena.get(k)[rows].tobytes() for k in fields) + (arena.v.masks[start:stop].tobytes(),)
+
+    def check_paired_opening(self):
+        pairs = len(self.seeds) // 2
+        flips = self.arena.flips
+        if (self.seeds[:pairs] != self.seeds[pairs:]
+                or not np.array_equal(flips[:2 * pairs], flips[2 * pairs:])
+                or self.opening_fingerprint(0, pairs) != self.opening_fingerprint(pairs)):
+            raise RuntimeError("Paired CR openings differ after switching policy seats")
 
     def record_targets(self):
         if self.target_collector is not None:
