@@ -557,6 +557,7 @@ class Trainer:
         cache = (FrozenPolicyCache(rollout.active, train.minibatch, self.device)
                  if self.device.type == "cuda" and train.epochs > 1 else None)
         cache_refs = not (cfg.magnet_mode.startswith("emagnet_") and cfg.magnet_ema_interval == "step")
+        prepare_inputs = getattr(self.net, "prepare_inputs", None)
         for epoch in range(train.epochs):
             replay = epoch > 0 and cache is not None and cache.storage is not None
             batches = self.batches(rollout)
@@ -566,6 +567,8 @@ class Trainer:
                     one_epoch_steps = batch_index
                 index = (times, seats)
                 public, private = adapter.rows(rollout.frames, times, seats, self.device)
+                if prepare_inputs is not None and not replay:
+                    public = prepare_inputs(public)
 
                 def data(array):
                     return to_device(array[index], self.device)
@@ -628,7 +631,8 @@ class Trainer:
                     with torch.set_grad_enabled(cfg.magnet_mode == "emagnet_rev" and alpha != 0):
                         ema_kl = chain_kl(current, refs[0])
                 magnet_loss = magnets.loss(magnet_cfg, current, refs, alpha, reverse_kl=ema_kl, mask=choice_w)
-                entropy, shares = current.entropy(detach_weights=cfg.exploration == "entropy_barrier")
+                with torch.set_grad_enabled(use_barrier or cfg.exploration == "entropy_floor"):
+                    entropy, shares = current.entropy(detach_weights=cfg.exploration == "entropy_barrier")
                 loss = policy_loss + train.value_weight * value_loss + magnet_loss
                 cap_loss = None
                 if rollout.cap_wait_exposure is not None:
