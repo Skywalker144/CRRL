@@ -218,19 +218,38 @@ class BattleNetV4(PublicFeatures, nn.Module):
             return sums, maxima
         return sums
 
-    def local_board(self, features, cells, sides, valid, overflow, card, pending):
-        encoded = self.entity_encoder(features)
+    def board_layout(self, z, e):
+        valid = e[..., 0] > 0
+        xy = (e[..., 3:5] / 1000).long()
+        cells = xy[..., 1].clamp(0, BOARD[0] - 1) * BOARD[1] + xy[..., 0].clamp(0, BOARD[1] - 1)
+        sides = e[..., 2].long().clamp(0, 2)
         grouped = (3 * cells + sides).masked_fill(~valid, 3 * CELLS)
-        order, offsets = self.cell_segments(grouped, 3 * CELLS)
-        sums, maxima = self.reduce_cells(encoded, order, offsets, peak=True)
-        b = len(encoded)
-        counts = offsets.diff(dim=1).reshape(b, CELLS, 3)[..., :2].float().log1p()
-        card = card.long()
-        queued = self.pending(torch.cat((self.embed(card), pending.float()), dim=-1))
-        xy = (pending[..., :2] * self.board_shape).long().clamp_min(0)
+        xy = (z["pending_state"][..., :2] * self.board_shape).long().clamp_min(0)
         pending_cells = xy[..., 1].clamp_max(BOARD[0] - 1) * BOARD[1] + xy[..., 0].clamp_max(BOARD[1] - 1)
-        order, offsets = self.cell_segments(pending_cells.masked_fill(card == 0, CELLS), CELLS)
-        queued = self.reduce_cells(queued, order, offsets)
+        n = valid.shape[1]
+        units = (e[..., 1] == 1) | (e[..., 1] == 2)
+        rank = (2 * (~valid).int() + (~units).int()) * n + torch.arange(n, device=e.device)
+        ids = rank.topk(min(MAX_ENTITY_TOKENS, n), largest=False).indices
+        visible = valid.gather(1, ids)
+        # Keep the attention layout fixed when the learner trims the packed entity suffix.
+        padding = MAX_ENTITY_TOKENS - ids.shape[1]
+        ids = F.pad(ids, (0, padding))
+        visible = F.pad(visible, (0, padding))
+        return (self.cell_segments(grouped, 3 * CELLS),
+                self.cell_segments(pending_cells.masked_fill(z["pending_card"] == 0, CELLS), CELLS),
+                self.cell_segments(cells.gather(1, ids).masked_fill(~visible, CELLS), CELLS), ids, visible)
+
+    def prepare_inputs(self, z):
+        # The segment boundaries and token indices depend only on this minibatch.
+        return {**z, "board_layout": self.board_layout(z, z["ent"].float())}
+
+    def local_board(self, features, entity_segments, pending_segments, overflow, card, pending):
+        encoded = self.entity_encoder(features)
+        sums, maxima = self.reduce_cells(encoded, *entity_segments, peak=True)
+        b = len(encoded)
+        counts = entity_segments[1].diff(dim=1).reshape(b, CELLS, 3)[..., :2].float().log1p()
+        queued = self.pending(torch.cat((self.embed(card.long()), pending.float()), dim=-1))
+        queued = self.reduce_cells(queued, *pending_segments)
 
         grid = torch.cat((sums.reshape(b, CELLS, -1).to(encoded.dtype),
                           maxima.reshape(b, CELLS, -1).to(encoded.dtype),
@@ -241,26 +260,17 @@ class BattleNetV4(PublicFeatures, nn.Module):
 
     def trunk(self, z, context, enemy_visible):
         e = z["ent"].float()
-        valid = e[..., 0] > 0
-        xy = (e[..., 3:5] / 1000).long()
-        cells = xy[..., 1].clamp(0, BOARD[0] - 1) * BOARD[1] + xy[..., 0].clamp(0, BOARD[1] - 1)
+        layout = z["board_layout"] if "board_layout" in z else self.board_layout(z, e)
+        entity_segments, pending_segments, unit_segments, ids, visible = layout
         features = self.entity_features(e)
-        b, n = valid.shape
-        local = self.local_board(features, cells, e[..., 2].long().clamp(0, 2), valid, z["overflow"],
+        b = len(e)
+        local = self.local_board(features, entity_segments, pending_segments, z["overflow"],
                                  z["pending_card"], z["pending_state"])
         regions = self.region_token(F.adaptive_avg_pool2d(local, (6, 6)).flatten(2).transpose(1, 2))
         context = torch.cat((regions, context), 1)
         roles = torch.cat((self.roles[:36], self.roles[36:37].expand(8, -1),
                            self.roles[37:38].expand(8, -1), self.roles[38:]))
         context = context + roles.to(context.dtype)
-        units = (e[..., 1] == 1) | (e[..., 1] == 2)
-        rank = (2 * (~valid).int() + (~units).int()) * n + torch.arange(n, device=e.device)
-        ids = rank.topk(min(MAX_ENTITY_TOKENS, n), largest=False).indices
-        visible = valid.gather(1, ids)
-        # Keep the attention layout fixed when the learner trims the packed entity suffix.
-        padding = MAX_ENTITY_TOKENS - ids.shape[1]
-        ids = F.pad(ids, (0, padding))
-        visible = F.pad(visible, (0, padding))
         selected = features.gather(1, ids[..., None].expand(-1, -1, features.shape[-1]))
         entity = self.unit_token(selected.masked_fill(~visible[..., None], 0))
         context_visible = F.pad(enemy_visible, (44, context.shape[1] - 52), value=True)
@@ -271,8 +281,7 @@ class BattleNetV4(PublicFeatures, nn.Module):
         entity, context = self.token_norm(tokens).split((ids.shape[1], context.shape[1]), dim=1)
         region_grid = self.region_grid(context[:, :36]).transpose(1, 2).reshape(b, 24, 6, 6)
         region_grid = F.interpolate(region_grid, size=BOARD, mode="bilinear", align_corners=False)
-        order, offsets = self.cell_segments(cells.gather(1, ids).masked_fill(~visible, CELLS), CELLS)
-        unit_grid = self.reduce_cells(self.unit_grid(entity).relu(), order, offsets).to(local.dtype)
+        unit_grid = self.reduce_cells(self.unit_grid(entity).relu(), *unit_segments).to(local.dtype)
         coords = self.coords.flatten(1).T.to(local.dtype).expand(b, -1, -1)
         grid = torch.cat((local.flatten(2).transpose(1, 2), region_grid.flatten(2).transpose(1, 2),
                           unit_grid, coords), dim=-1)
