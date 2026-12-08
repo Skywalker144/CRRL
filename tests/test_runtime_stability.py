@@ -72,6 +72,41 @@ def test_pfsp_normalizes_large_finite_epsilon(tmp_path):
     np.testing.assert_allclose([o.weight for o in pool.distribution()], [1 / 3] * 3)
 
 
+def test_pfsp_adaptive_ratio_warmup_and_bounds(tmp_path):
+    cfg = SelfPlay(league_mode="pfsp", historical_ratio=0.35, pfsp_adaptive=True, pfsp_epsilon=0.05)
+    pool = OpponentPool(cfg, tmp_path)
+    assert pool.historical_ratio() == 0
+    pool.history = ["a.pt", "b.pt"]
+    assert pool.historical_ratio() == cfg.historical_ratio
+    pool.rates = {"a.pt": dict(ema=0.3, games=32), "b.pt": dict(ema=0.7, games=32)}
+    expected = (0.54 * 0.3 + 0.14 * 0.7) / 0.68
+    assert pool.weighted_score(pool.distribution()) == pytest.approx(expected)
+    assert pool.historical_ratio() == pytest.approx(0.35 + 0.75 * (0.55 - expected))
+    assert pool.historical_ratio(0.4) > pool.historical_ratio(0.55) > pool.historical_ratio(0.6)
+    for score, bound in ((0.0, cfg.historical_ratio_max), (1.0, cfg.historical_ratio_min)):
+        for observed in pool.rates.values():
+            observed["ema"] = score
+        assert pool.historical_ratio() == bound
+    pool.config = replace(cfg, pfsp_adaptive=False)
+    assert pool.historical_ratio() == cfg.historical_ratio
+
+
+def test_pfsp_forgets_only_recorded_opponents_without_completed_games(tmp_path):
+    pool = OpponentPool(SelfPlay(league_mode="pfsp", pfsp_forget_rate=0.1), tmp_path)
+    pool.history = ["won.pt", "lost.pt", "even.pt", "played.pt", "unseen.pt"]
+    pool.rates = {key: dict(ema=score, games=7) for key, score in
+                  zip(pool.history[:4], (0.9, 0.1, 0.5, 0.8), strict=True)}
+    pool.record("played.pt", 0.0)
+    played = pool.rates["played.pt"].copy()
+    for _ in range(3):
+        pool.forget_unplayed({"played.pt"})
+    assert pool.rates["won.pt"] == pytest.approx(dict(ema=0.5 + 0.4 * 0.9**3, games=7))
+    assert pool.rates["lost.pt"] == pytest.approx(dict(ema=0.5 - 0.4 * 0.9**3, games=7))
+    assert pool.rates["even.pt"] == dict(ema=0.5, games=7)
+    assert pool.rates["played.pt"] == played
+    assert "unseen.pt" not in pool.rates
+
+
 def test_fixed_slot_models_reload_weights_and_buffers_in_place(tmp_path, monkeypatch):
     from crrl.core import trainer as training
 
