@@ -145,22 +145,35 @@ def test_cr_actor_packet_replaces_padded_rows_and_history_tail():
             "cards": np.arange(5 * 8, dtype=np.int16).reshape(5, 8)}
     uniform = np.linspace(0, 1, 10, dtype=np.float32).reshape(5, 2)
     packet = Packet(data, uniform, 8, 8, torch.device("cuda"))
-    packet.write(data, uniform)
+    seats = np.array([4, 0, 2, 1, 3])
+    packet.write(data, uniform, seats=seats)
     torch.cuda.synchronize()
-    data = {"events": data["events"][:3, :, :2], "cards": data["cards"][:3]}
-    packet.write(data, uniform[:3])
-    ids = np.minimum(np.arange(8), 2)
+    data = {"events": data["events"][:, :, :2], "cards": data["cards"]}
+    packet.write(data, uniform[:3], seats=seats[:3])
+    ids = seats[np.minimum(np.arange(8), 2)]
     expected = np.pad(data["events"][ids], ((0, 0), (0, 0), (0, 6), (0, 0)))
     np.testing.assert_array_equal(packet.fields["events"].cpu().numpy(), expected)
     np.testing.assert_array_equal(packet.fields["cards"].cpu().numpy(), data["cards"][ids])
     np.testing.assert_array_equal(packet.uniforms.cpu().numpy(), np.pad(uniform[:3], ((0, 5), (0, 0))))
 
 
+def test_frozen_cache_budget_accounts_for_allocator_cap_and_minibatch(monkeypatch):
+    from crrl.core.frozen_cache import device_cache_budget
+
+    gib = 2**30
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (12 * gib, 32 * gib))
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda _: 20 / 32)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _: 2 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 18 * gib)
+    assert device_cache_budget(torch.device("cuda"), 1024) == 10 * gib
+    assert device_cache_budget(torch.device("cuda"), 2048) == 2 * gib
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("inactive_prefix", (0, 1))
-def test_frozen_policy_cache_preserves_float32_and_sample_order(inactive_prefix):
+def test_frozen_policy_cache_preserves_float32_and_sample_order(inactive_prefix, monkeypatch):
     from crrl.core.action_space import ActionTree, Head
-    from crrl.core.frozen_cache import FrozenPolicyCache
+    from crrl.core import frozen_cache
 
     device = torch.device("cuda")
     rows = torch.arange(4, device=device)
@@ -173,21 +186,27 @@ def test_frozen_policy_cache_preserves_float32_and_sample_order(inactive_prefix)
     tree = ActionTree.from_logits(cmd, legal, Head(cmd[..., None] * rows[:, None, None] +
                                                  torch.arange(3, device=device), active, mask,
                                                  inactive_prefix=inactive_prefix))
-    cache = FrozenPolicyCache(np.ones((1, 4), dtype=bool), 2, device)
-    for selection in ([2, 0], [3, 1]):
-        cache.add((0, selection), (tree.at(selection),))
-    cache.flush()
-    assert cache.storage[0][1].shape == (4, 2 - inactive_prefix, 3)
-    assert cache.storage[0][1].dtype == np.float32
-    selection = [1, 2]
-    expected = tree.at(selection)
-    actual, = cache.read((0, selection), expected)
-    for left, right in ((actual.cmd, expected.cmd), (actual.heads[0].logits, expected.heads[0].logits)):
-        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    def read(budget):
+        monkeypatch.setattr(frozen_cache, "device_cache_budget", lambda *_: budget)
+        cache = frozen_cache.FrozenPolicyCache(np.ones((1, 4), dtype=bool), 2, device)
+        for selection in ([2, 0], [3, 1]):
+            cache.add((0, selection), (tree.at(selection),))
+        cache.flush()
+        assert cache.storage[0][1].shape == (4, 2 - inactive_prefix, 3)
+        assert (cache.staging is None) == bool(budget)
+        selection = [1, 2]
+        expected = tree.at(selection)
+        actual, = cache.read((0, selection), expected)
+        for left, right in ((actual.cmd, expected.cmd), (actual.heads[0].logits, expected.heads[0].logits)):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
+        return actual.cmd, actual.heads[0].logits
+
+    torch.testing.assert_close(read(0), read(2**20), rtol=0, atol=0)
 
 
 @pytest.mark.native_cr
-def test_cr_slot_kl_tail_reaches_rare_battlenet_logit():
+def test_cr_slot_kl_tail_reaches_rare_battlenet_logit(monkeypatch):
+    from crrl.core.action_space import ActionTree
     from crrl.games.cr.adapter import Adapter, tensors
     from crrl.profiles import load_profile
 
@@ -214,7 +233,13 @@ def test_cr_slot_kl_tail_reaches_rare_battlenet_logit():
         policy = adapter.forward(model, public).policy.at(slice(0, 1))
 
     assert torch.isfinite(policy.cmd[0, slot + 1]) and policy.cmd[0, slot + 1] < -80
+    def unused(_tree):
+        pytest.fail("The zero-coefficient placement prior should not be computed")
+    monkeypatch.setattr(ActionTree, "uniforms", unused)
     loss = adapter.prior(model, policy, policy.detach(), update=settings.prior_decay_updates)
+    slots = policy.cmd[0, 1:][policy.legal[0, 1:]]
+    expected = settings.slot_kl_tail * (-slots.log_softmax(-1).mean() - np.log(len(slots)))
+    torch.testing.assert_close(loss, expected, rtol=0, atol=1e-8)
     loss.backward()
     assert offset.grad[0, slot, 0].item() == pytest.approx(-settings.slot_kl_tail / int(active.sum()))
 
