@@ -5,6 +5,7 @@ import torch
 from torch.nn import functional as F
 from ..base import MetricRatio, to_device
 
+from .arena import _packing
 from .battle import AUX_HORIZONS
 
 # Balance the reduced losses before applying the profile's auxiliary_weight.
@@ -37,6 +38,9 @@ class LeagueTargets:
         other = arena.rows ^ 1
         self.card_ids = np.sort(arena.dealt.reshape(arena.b, 8)[other] - 1, axis=-1)
         self.deck_columns = np.searchsorted(arena.audited_ids, self.card_ids + 1).astype(np.int16)
+        fields = arena.training_entities
+        self.unit_fields = (fields["entity.present"], *(fields["entity." + k + ".true"]
+                            for k in ("kind", "side", "flags", "row", "hp", "max_hp", "x", "y")))
         self.cost = np.array([arena.catalog.unit_elixir.get(n, 0) for n in vocab], np.float32)
         self.role = np.array([
             -1 if (entity := arena.catalog.entities.get(name)) is None else
@@ -46,25 +50,14 @@ class LeagueTargets:
 
     def record(self, arena):
         self.revealed.append(arena.get("enemy_seen").astype(np.int16) + 1)
-        fields = arena.training_entities
-        def read(key):
-            return fields["entity." + key + ".true"]
-
-        absolute_side = read("side")
-        ids = read("row")
-        kind = read("kind")
-        units = kind == arena.s.kinds["character"]
-        units |= kind == arena.s.kinds.get("building", -1)
-        troops = (
-            (fields["entity.present"] != 0) & units
-            & ((read("flags") & arena.s.flags["alive"]) != 0) & (absolute_side < 2)
-            & (absolute_side >= 0) & (ids >= 0)
-        )
-        game, ent = np.nonzero(troops)
-        side, ids = absolute_side[game, ent], ids[game, ent]
-        hp = read("hp")[game, ent] / read("max_hp")[game, ent].clip(min=1)
-        value = hp.clip(0, 1) * self.cost[ids]
-        field = np.bincount(2 * game + side, weights=value, minlength=arena.b).astype(np.float32)
+        if arena.native_packing:
+            field, heat = _packing.unit_targets(
+                self.unit_fields, arena.flips, self.cost, self.role, arena.s.kinds["character"],
+                arena.s.kinds.get("building", -1), arena.s.flags["alive"],
+            )
+        else:
+            field, heat = self.numpy_unit_targets(arena)
+        self.spatial.append(heat)
         available = arena.available_elixir().astype(np.float32)
         other = arena.rows ^ 1
         elixir_diff = available - available[other]
@@ -84,6 +77,26 @@ class LeagueTargets:
         self.lanes.append(np.column_stack((hp, (arena.get("crowns") -
                                                 arena.get("crowns_enemy")).astype(np.float32))))
 
+    def numpy_unit_targets(self, arena):
+        fields = arena.training_entities
+        def read(key):
+            return fields["entity." + key + ".true"]
+
+        absolute_side = read("side")
+        ids = read("row")
+        kind = read("kind")
+        units = kind == arena.s.kinds["character"]
+        units |= kind == arena.s.kinds.get("building", -1)
+        troops = (
+            (fields["entity.present"] != 0) & units
+            & ((read("flags") & arena.s.flags["alive"]) != 0) & (absolute_side < 2)
+            & (absolute_side >= 0) & (ids >= 0)
+        )
+        game, ent = np.nonzero(troops)
+        side, ids = absolute_side[game, ent], ids[game, ent]
+        hp = read("hp")[game, ent] / read("max_hp")[game, ent].clip(min=1)
+        value = hp.clip(0, 1) * self.cost[ids]
+        field = np.bincount(2 * game + side, weights=value, minlength=arena.b).astype(np.float32)
         roles = self.role[ids]
         known = roles >= 0
         game, ent, side, roles = (v[known] for v in (game, ent, side, roles))
@@ -97,7 +110,7 @@ class LeagueTargets:
             cell = (sy // 1000).clip(0, 31) * 18 + (sx // 1000).clip(0, 17)
             np.bitwise_or.at(heat, (seat, 3 * (viewer != side) + roles, cell // 8),
                              1 << (cell % 8))
-        self.spatial.append(heat)
+        return field, heat
 
     def targets(self, live):
         resources = np.stack(self.resources)
