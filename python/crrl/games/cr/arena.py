@@ -317,12 +317,18 @@ class Arena:
             ent, overflow = self.numpy_entities(raw, cnt, flipped)
         self.native_overflow += int(self.get("entity_overflow").sum())
         masks = self.v.masks[:, :, 1:2305].reshape(self.b, 4, 32, 18)
-        if len(flipped):
-            masks = masks.copy()
-            reflected = (17 - np.arange(18) + self.mirror_shift(flipped)[..., None, None]) % 18
-            masks[flipped] = np.take_along_axis(masks[flipped], reflected, axis=-1)
-        cards = self.public_cards(events, count, masks.any(axis=(2, 3)))
-        masks = masks & (cards["hand_to_deck"] >= 0)[..., None, None]
+        if self.native_packing and len(flipped):
+            packed, playable = _packing.masks(masks, self.flips, self.boundary_snap[self.get("hand_card") + 1])
+            cards = self.public_cards(events, count, playable)
+            packed[cards["hand_to_deck"] < 0] = 0
+        else:
+            if len(flipped):
+                masks = masks.copy()
+                reflected = (17 - np.arange(18) + self.mirror_shift(flipped)[..., None, None]) % 18
+                masks[flipped] = np.take_along_axis(masks[flipped], reflected, axis=-1)
+            cards = self.public_cards(events, count, masks.any(axis=(2, 3)))
+            masks = masks & (cards["hand_to_deck"] >= 0)[..., None, None]
+            packed = np.packbits(masks.reshape(self.b, -1), axis=-1, bitorder="little")
         observation = dict(
             ent=ent,
             overflow=overflow,
@@ -331,7 +337,7 @@ class Arena:
             pending_card=pending_card,
             pending_state=pending.astype(np.float16),
             scalars=scalars.astype(np.float16),
-            mask=np.packbits(masks.reshape(self.b, -1), axis=-1, bitorder="little"),
+            mask=packed.reshape(self.b, -1),
         )
         observation.update(cards)
         return observation
