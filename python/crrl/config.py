@@ -57,6 +57,12 @@ class SelfPlay:
     pfsp_power: float = 2.0
     pfsp_epsilon: float = 0.01
     pfsp_ema_alpha: float = 0.04
+    pfsp_adaptive: bool = field(default=False, kw_only=True)
+    historical_ratio_min: float = field(default=0.25, kw_only=True)
+    historical_ratio_max: float = field(default=0.65, kw_only=True)
+    pfsp_target_score: float = field(default=0.55, kw_only=True)
+    pfsp_adaptive_gain: float = field(default=1.5, kw_only=True)
+    pfsp_forget_rate: float = field(default=0.0, kw_only=True)
     generation_updates: int = 100
     admission_threshold: float = 0.55
     pipeline_levels: int = 2
@@ -141,6 +147,11 @@ SCHEDULES = {"constant", "cosine", "power_law", "piecewise_hold_cosine"}
 EMA_INTERVALS = {"step", "update"}
 CR_SLOT_KL_INITIAL = 0.025
 SURROGATES = {"ppo", "ripo", "ripo_factored", "neurd"}
+LEGACY_PFSP_FIELDS = frozenset({
+    "pfsp_adaptive", "historical_ratio_min", "historical_ratio_max",
+    "pfsp_target_score", "pfsp_adaptive_gain", "pfsp_forget_rate",
+})
+
 MAGNETS = {"none", "uniform", "emagnet_rev", "emagnet_fwd", "window_rev",
            "window_fwd", "mix_rev", "rnad"}
 LEAGUES = {"selfplay", "uniform_fsp", "pfsp", "league", "mixed_league", "p2sro"}
@@ -178,10 +189,12 @@ class Config:
         for name, part in PARTS.items():
             schema = get_type_hints(part)
             raw = data[name]
-            if not isinstance(raw, dict) or set(raw) != schema.keys():
+            optional = LEGACY_PFSP_FIELDS if part is SelfPlay else ()
+            if (not isinstance(raw, dict) or set(raw) - schema.keys()
+                    or schema.keys() - raw.keys() - set(optional)):
                 raise ValueError(f"Invalid fields in {name}")
-            parts[name] = part(**{key: value(kind, raw[key], f"{name}.{key}")
-                                 for key, kind in schema.items()})
+            parts[name] = part(**{key: value(schema[key], item, f"{name}.{key}")
+                                 for key, item in raw.items()})
         return cls(**parts).validate()
 
     def signature(self) -> dict:
@@ -265,6 +278,14 @@ class Config:
         require(s.pfsp_power > 0 and s.pfsp_epsilon > 0 and 0.5 <= s.admission_threshold <= 1
                 and 0 <= s.historical_ratio <= 1, "Invalid opponent sampling or admission settings")
         require(0 < s.pfsp_ema_alpha <= 1, "pfsp_ema_alpha must be in (0, 1]")
+        require(0 <= s.historical_ratio_min <= s.historical_ratio_max <= 1,
+                "Invalid historical ratio bounds")
+        require(not s.pfsp_adaptive or s.historical_ratio_min <= s.historical_ratio <= s.historical_ratio_max,
+                "The base historical ratio must be within the adaptive bounds")
+        require(0 < s.pfsp_target_score < 1 and s.pfsp_adaptive_gain >= 0 and 0 <= s.pfsp_forget_rate < 1,
+                "Invalid PFSP adaptation or forgetting settings")
+        require(s.league_mode == "pfsp" or not (s.pfsp_adaptive or s.pfsp_forget_rate > 0),
+                "Adaptive historical ratio and forgetting require league_mode=pfsp")
         require(min(t.lr, t.grad_clip, t.minibatch, t.epochs, t.lr_decay_updates) > 0
                 and min(t.value_weight, t.auxiliary_weight, t.shape_weight, t.weight_decay, t.kl_target,
                         t.lr_hold_updates) >= 0, "Invalid training sizes, rates or weights")

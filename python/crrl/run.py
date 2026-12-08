@@ -51,6 +51,7 @@ OBSERVATION_RUN_FIELDS = frozenset({
 
 
 def _training_config(payload: dict) -> dict:
+    payload = Config.from_dict(payload).serializable()
     run_cfg = {k: v for k, v in payload.get("run", {}).items() if k not in OBSERVATION_RUN_FIELDS}
     # crforge assigns each seeded game to a worker independently. Games, policy
     # batch shapes and the learner's random streams are independent of pool size.
@@ -96,12 +97,13 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
         config_file = output / "config.json"
         if state is not None and (not resume or weights is not None):
             raise ValueError(f"{output} already has training state. Use --resume or a new output directory.")
-        if state is not None and config_file.is_file() and read_json(config_file) != config.serializable():
+        if (state is not None and config_file.is_file()
+                and Config.from_dict(read_json(config_file)) != config):
             write_json(config_file, config.serializable())
         if state is None and config_file.is_file():
             if not resume or _training_config(read_json(config_file)) != _training_config(config.serializable()):
                 raise ValueError(f"Existing run initialization at {output} requires --resume with the same configuration")
-            if read_json(config_file) != config.serializable():
+            if Config.from_dict(read_json(config_file)) != config:
                 write_json(config_file, config.serializable())
         if state is None and config_file.exists():
             source = read_json(output / "initialization.json")
@@ -252,17 +254,25 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
                 else:
                     old_file = state["checkpoint"]
                     opponents = pool.distribution()
+                    weighted_score = pool.weighted_score(opponents) if mode == "pfsp" and opponents else None
+                    historical_ratio = pool.historical_ratio(weighted_score)
                     points, games = 0.0, 0
+                    played = set()
 
                     def record(key, score):
                         nonlocal points, games
                         pool.record(key, score)
+                        played.add(key)
                         points += score
                         games += 1
 
-                    row = dict(trainer.train(opponents, record=record,
-                                             historical_ratio=config.selfplay.historical_ratio),
+                    row = dict(trainer.train(opponents, record=record, historical_ratio=historical_ratio),
                                elapsed=elapsed())
+                    if mode == "pfsp":
+                        row["historical_ratio_eff"] = historical_ratio
+                        if weighted_score is not None:
+                            row["pfsp_weighted_score"] = weighted_score
+                        pool.forget_unplayed(played)
                     if games:
                         row.update(pfsp_score=points / games, pfsp_completed=games)
                     row.update(pool.summary())

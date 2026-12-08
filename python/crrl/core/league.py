@@ -87,6 +87,30 @@ class OpponentPool:
     def record(self, key: str, score: float) -> None:
         record_score(self.rates, key, score, self.config.pfsp_ema_alpha)
 
+    def weighted_score(self, distribution: tuple[Opponent, ...]) -> float:
+        return sum(opp.weight * self.win_rate(opp.file.name) for opp in distribution)
+
+    def historical_ratio(self, weighted_score: float | None = None) -> float:
+        if not self.history:
+            return 0.0
+        cfg = self.config
+        if not cfg.pfsp_adaptive:
+            return cfg.historical_ratio
+        games = sum(self.rates[key]["games"] for key in self.history if key in self.rates)
+        # Shrink the full-pool estimate toward the target with 64 prior games.
+        score = self.weighted_score(self.distribution()) if weighted_score is None else weighted_score
+        deficit = (cfg.pfsp_target_score - score) * (games / (games + 64))
+        return min(cfg.historical_ratio_max, max(cfg.historical_ratio_min,
+                                               cfg.historical_ratio + cfg.pfsp_adaptive_gain * deficit))
+
+    def forget_unplayed(self, played: set[str]) -> None:
+        decay = self.config.pfsp_forget_rate
+        if decay:
+            for key in self.history:
+                if key in self.rates and key not in played:
+                    observed = self.rates[key]
+                    observed["ema"] = 0.5 + (1 - decay) * (observed["ema"] - 0.5)
+
     def summary(self) -> dict:
         return pool_summary(self.history, self.rates)
 
