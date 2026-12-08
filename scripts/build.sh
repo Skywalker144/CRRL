@@ -16,6 +16,6 @@ header=$("$crrl_python" -c 'import sysconfig; print(sysconfig.get_path("include"
 numpy=$("$crrl_python" -c 'import numpy; print(numpy.get_include())')
 build_folder=$(mktemp -d "$crrl_root/.native-build.XXXXXX")
 trap 'rm -rf -- "$build_folder"' EXIT
-"${CXX:-c++}" -std=c++17 -O3 -DNDEBUG -fPIC -shared -I"$header" -I"$numpy" \
+"${CXX:-c++}" -std=c++17 -O3 -ffp-contract=off -DNDEBUG -fPIC -shared -I"$header" -I"$numpy" \
     cpp/cr_packing/packing.cpp -o "$build_folder/_packing$extension"
 mv -- "$build_folder/_packing$extension" "python/crrl/games/cr/_packing$extension"
