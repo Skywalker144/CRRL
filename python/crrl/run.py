@@ -1,6 +1,6 @@
 """Single arm launch and publication around a committed update counter."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
 import signal
@@ -52,7 +52,10 @@ OBSERVATION_RUN_FIELDS = frozenset({
 
 def _training_config(payload: dict) -> dict:
     run_cfg = {k: v for k, v in payload.get("run", {}).items() if k not in OBSERVATION_RUN_FIELDS}
-    return {**payload, "run": run_cfg}
+    # crforge assigns each seeded game to a worker independently. Games, policy
+    # batch shapes and the learner's random streams are independent of pool size.
+    environment = {k: v for k, v in payload["environment"].items() if k != "threads"}
+    return {**payload, "run": run_cfg, "environment": environment}
 
 
 def saved_state(output: Path, config: Config):
@@ -306,7 +309,7 @@ def observation(name, operation):
 
 def evaluate_trainer(trainer, output, policy, history):
     from .elo_tracker import EVAL_SEED, update_elo_history
-    from .evaluation import match
+    from .evaluation import MatchSeries, match
 
     update = policy["update"]
     snapshot = output / "checkpoints" / f"update-{update:08d}.pt"
@@ -314,14 +317,15 @@ def evaluate_trainer(trainer, output, policy, history):
     reports, played = {}, {}
     opponents = {name: f"bot:{name}" for name in trainer.adapter.bots}
     opponents.update({name: output / file for name, file in history.items()})
-    for name, opponent in opponents.items():
-        key = opponent.resolve() if isinstance(opponent, Path) else opponent
-        if key not in played:
-            played[key] = match(trainer.adapter, left, opponent, pairs=trainer.config.run.eval_pairs,
-                                seed=EVAL_SEED, cache=output / "match-cache")
-        result = played[key]
-        reports[name] = result.as_dict() | {"score": result.score}
-        if name in history:
-            reports[name]["checkpoint"] = history[name]
-    observation("historical evaluation", lambda: update_elo_history(trainer, output, update, policy, played=played))
+    with closing(MatchSeries(trainer.adapter, left)) as series:
+        for name, opponent in opponents.items():
+            key = opponent.resolve() if isinstance(opponent, Path) else opponent
+            if key not in played:
+                played[key] = match(trainer.adapter, left, opponent, pairs=trainer.config.run.eval_pairs,
+                                    seed=EVAL_SEED, cache=output / "match-cache", series=series)
+            result = played[key]
+            reports[name] = result.as_dict() | {"score": result.score}
+            if name in history:
+                reports[name]["checkpoint"] = history[name]
+        observation("historical evaluation", lambda: update_elo_history(trainer, output, update, policy, played=played, series=series))
     write_json(output / "evaluation" / f"update-{update:08d}.json", reports)

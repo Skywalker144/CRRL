@@ -1,5 +1,6 @@
 """Checkpoint evaluation and monitoring regression tests."""
 
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -107,23 +108,22 @@ def test_match_keeps_sampling_on_physical_seats_and_reuses_reverse_cache(tmp_pat
     draws = []
 
     class Session:
-        def opening_fingerprint(self):
-            return b"same opening"
+        def check_paired_opening(self):
+            pass
 
         def observe(self):
-            return Observation({"seat": np.arange(2)}, {})
+            return Observation({"seat": np.arange(4) % 2}, {})
 
         def step(self, actions):
-            score = .5 + .5 * (actions[0, 0] - actions[1, 0])
-            return Transition(np.array([True]), np.array([score]), np.zeros(2))
+            score = .5 + .5 * (actions[::2, 0] - actions[1::2, 0])
+            return Transition(np.ones(2, bool), score, np.zeros(4))
 
         def close(self):
             pass
 
-    def act(skill, obs, generator, temperature):
-        uniform = torch.rand(1, generator=generator)
-        draws.append((int(obs["seat"][0]), uniform.item()))
-        return PolicyOutput((uniform < skill).long().reshape(1, 1), None, None)
+    def act(skill, obs, generator, temperature, *, uniforms, graph_rows):
+        draws.extend(zip(obs["seat"].tolist(), uniforms[:, 0].tolist()))
+        return PolicyOutput((uniforms[:, :1] < skill).long(), None, None)
 
     adapter = SimpleNamespace(device=torch.device("cpu"), head_names=("cmd",), max_steps=1,
                               config=SimpleNamespace(environment=SimpleNamespace(deck="xbow")),
@@ -136,6 +136,11 @@ def test_match_keeps_sampling_on_physical_seats_and_reuses_reverse_cache(tmp_pat
     save(right, {"skill": 0.0})
     original.write_bytes(left.read_bytes())
     cache = tmp_path / "cache"
+    old_key = dict(entrants=sorted(hashlib.sha256(p.read_bytes()).hexdigest() for p in (left, right)),
+                   runtime={"runtime": 1}, pairs=1, seed=8, temperature=1.0,
+                   opening=vars(evaluation.opening_plan()), version=5)
+    old_file = cache / (hashlib.sha256(json.dumps(old_key, sort_keys=True).encode()).hexdigest() + ".json")
+    write_json(old_file, MatchResult(0, 2, 0).as_dict())
     digest = evaluation.digest_stream
 
     def replace_while_hashing(stream):
@@ -147,23 +152,26 @@ def test_match_keeps_sampling_on_physical_seats_and_reuses_reverse_cache(tmp_pat
     monkeypatch.setattr(evaluation, "digest_stream", replace_while_hashing)
     result = evaluation.match(adapter, left, right, pairs=1, seed=8, cache=cache)
     assert result == MatchResult(2, 0, 0)
-    assert draws[:2] == draws[2:][::-1]
+    assert draws[:2] == draws[2:] == [
+        (seat, torch.rand(2, generator=torch.Generator().manual_seed(9 + seat))[0].item())
+        for seat in (0, 1)]
     assert evaluation.match(adapter, right, original, pairs=1, seed=8, cache=cache) == result.reversed()
-    assert len(draws) == 4 and len(list(cache.glob("*.json"))) == 1
+    assert len(draws) == 4 and len(list(cache.glob("*.json"))) == 2
     assert evaluation.match(adapter, left, right, pairs=1, seed=8, cache=cache) == MatchResult(0, 2, 0)
-    assert len(draws) == 8 and len(list(cache.glob("*.json"))) == 2
+    assert len(draws) == 8 and len(list(cache.glob("*.json"))) == 3
 
 
 def test_classic6_matchups_follow_the_first_entrant_across_legs(monkeypatch):
     class Session:
-        def opening_fingerprint(self):
-            return b"same opening"
+        def check_paired_opening(self):
+            pass
 
         def observe(self):
-            return Observation({"seat": np.arange(4)}, {})
+            return Observation({"seat": np.arange(8)}, {})
 
         def step(self, actions):
-            return Transition(np.ones(2, dtype=bool), np.array([1.0, 0.5 + 0.5 * actions[2, 0]]), np.zeros(4))
+            return Transition(np.ones(4, dtype=bool),
+                              np.array([1., .5 + .5 * actions[2, 0], 1., .5 + .5 * actions[6, 0]]), np.zeros(8))
 
         def close(self):
             pass
@@ -173,7 +181,7 @@ def test_classic6_matchups_follow_the_first_entrant_across_legs(monkeypatch):
     monkeypatch.setattr(evaluation, "load_entrant", lambda _, entrant: entrant)
     adapter = SimpleNamespace(device=torch.device("cpu"), head_names=("cmd",), max_steps=1,
                               config=SimpleNamespace(environment=SimpleNamespace(deck="classic6")),
-                              act=lambda skill, *_: PolicyOutput(torch.full((2, 1), skill), None, None),
+                              act=lambda skill, *_, **kw: PolicyOutput(torch.full((4, 1), skill), None, None),
                               session=lambda *args, **kwargs: Session(), drop_actors=lambda models: None)
     result = evaluation.match(adapter, 1, 0, pairs=2, seed=8)
     expected = {
@@ -191,6 +199,37 @@ def test_classic6_matchups_follow_the_first_entrant_across_legs(monkeypatch):
     one = MatchResult(1, 0, 0, {"hog-cycle/log-bait": dict(wins=1, draws=0, losses=0)})
     assert one.reversed() == MatchResult(0, 0, 1, {"log-bait/hog-cycle": dict(wins=0, draws=0, losses=1)})
     assert one.reversed().reversed() == one
+
+
+def test_unequal_leg_lengths_keep_separate_physical_rng_streams():
+    seen = {}
+
+    class Arena:
+        steps = 0
+
+        def observe(self):
+            return Observation({"index": np.arange(12)}, {})
+
+        def step(self, orders):
+            self.steps += 1
+            done = np.array([1, 0, 0, 0, 1, 1], bool)
+            return Transition(done if self.steps == 1 else ~done, np.full(6, .5), np.zeros(12))
+
+    arena = Arena()
+
+    def act(model, obs, generator, temperature, *, uniforms, graph_rows):
+        for index, u in zip(obs["index"], uniforms, strict=True):
+            seen[arena.steps, index] = u
+        return PolicyOutput(torch.zeros((len(uniforms), 1)), None, None)
+
+    evaluation._play(SimpleNamespace(head_names=("cmd",), max_steps=2, act=act), (0, 1), arena, 3, 81, 1.)
+    for leg, surviving in enumerate(([1, 2], [0])):
+        for seat in range(2):
+            stream = torch.Generator().manual_seed(82 + seat)
+            for step, games in enumerate((range(3), surviving)):
+                expected = torch.rand((len(games), 2), generator=stream)
+                actual = torch.stack([seen[step, 6 * leg + 2 * game + seat] for game in games])
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_pool_summary_uses_smoothed_played_members(tmp_path):
@@ -397,7 +436,14 @@ def test_saved_state_allows_observation_cadence_but_guards_semantics(tmp_path):
     write_json(tmp_path / "config.json", silent.serializable())
     write_json(tmp_path / "state.json", {"update": 925})
     assert saved_state(tmp_path, cfg)["update"] == 925
+    moved = replace(cfg, environment=replace(cfg.environment, threads=cfg.environment.threads + 1))
+    assert saved_state(tmp_path, moved)["update"] == 925
     for bad in (
+        replace(cfg, environment=replace(cfg.environment, games=cfg.environment.games + 1)),
+        replace(cfg, environment=replace(cfg.environment, deck="classic6")),
+        replace(cfg, train=replace(cfg.train, minibatch=cfg.train.minibatch * 2)),
+        replace(cfg, train=replace(cfg.train, cuda_graph=not cfg.train.cuda_graph)),
+        replace(cfg, train=replace(cfg.train, compact_learner_entities=not cfg.train.compact_learner_entities)),
         replace(cfg, run=replace(cfg.run, seed=cfg.run.seed + 1)),
         replace(cfg, run=replace(cfg.run, eval_pairs=cfg.run.eval_pairs + 8)),
         replace(cfg, train=replace(cfg.train, lr=cfg.train.lr * 2)),

@@ -1,12 +1,14 @@
 """Incremental ratings and population diagnostics from paired checkpoint matches."""
 
+from contextlib import closing, nullcontext
+
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import expit
 
 from .autoelo import checkpoints
 from .core.psro_solver import solve_symmetric_nash
-from .evaluation import match
+from .evaluation import MatchSeries, match
 from .provenance import read_json, write_json
 
 EVAL_SEED = 0xE10
@@ -94,7 +96,7 @@ def _diagnostics(update, rates, opponents):
                 worst_response_adv=float(max(0.0, np.max(0.5 - rates[-1, :]))))
 
 
-def update_elo_history(trainer, output, update, policy, *, played=None):
+def update_elo_history(trainer, output, update, policy, *, played=None, series=None):
     """Evaluate one checkpoint and atomically publish its updated rating graph."""
     report = _read_history(output)
     entries = {entry["update"]: entry for entry in report["timeline"]}
@@ -106,17 +108,18 @@ def update_elo_history(trainer, output, update, policy, *, played=None):
     left = snapshots.get(update, policy)
     played = played or {}
     scores = {}
-    for lo in selected:
-        opponent = snapshots[lo]
-        key = f"{update}:{lo}"
-        if key not in report["matches"]:
-            result = played.get(opponent.resolve())
-            if result is None:
-                result = match(trainer.adapter, left, opponent, pairs=trainer.config.run.eval_pairs,
-                               seed=EVAL_SEED, cache=output / "match-cache")
-            report["matches"][key] = dict(result.as_dict(), games=result.games)
-        counts = report["matches"][key]
-        scores[lo] = (counts["wins"] + 0.5 * counts["draws"]) / counts["games"]
+    with closing(MatchSeries(trainer.adapter, left)) if series is None else nullcontext(series) as series:
+        for lo in selected:
+            opponent = snapshots[lo]
+            key = f"{update}:{lo}"
+            if key not in report["matches"]:
+                result = played.get(opponent.resolve())
+                if result is None:
+                    result = match(trainer.adapter, left, opponent, pairs=trainer.config.run.eval_pairs,
+                                   seed=EVAL_SEED, cache=output / "match-cache", series=series)
+                report["matches"][key] = dict(result.as_dict(), games=result.games)
+            counts = report["matches"][key]
+            scores[lo] = (counts["wins"] + 0.5 * counts["draws"]) / counts["games"]
 
     updates = sorted(set(report["updates"]) | {update, *selected})
     matches = {tuple(map(int, key.split(":"))): result for key, result in report["matches"].items()}

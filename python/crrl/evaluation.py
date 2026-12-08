@@ -1,7 +1,7 @@
 """Side-balanced native matches, content-addressed caching and meta-strategies."""
 
 from collections import defaultdict
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from itertools import combinations
 import hashlib
 from importlib.util import find_spec
@@ -14,7 +14,7 @@ import torch
 from .core.psro_solver import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
 from .core.trainer import device_generator, initialized, take_fields, verify_policy
 from .games.cr.catalog import CLASSIC6, CLASSIC_DECKS
-from .games.cr.parallel import opening_plan
+from .games.cr.parallel import OpeningPlan, opening_plan
 from .games.base import MatchResult
 from .provenance import digest, digest_stream, load, read_json, write_json
 
@@ -47,81 +47,130 @@ def _cache_entrant(entrant, files):
     return fingerprint, stream
 
 
+class MatchSeries:
+    """Own at most two evaluation policies and one native session for a fixed left entrant."""
+
+    def __init__(self, adapter, left):
+        self.adapter, self.left = adapter, left
+        self.files = ExitStack()
+        self.left_source = self.left_model = self.opponent = self.signature = self.arena = None
+
+    def close(self):
+        self.files.close()
+        if self.arena is not None:
+            self.arena.close()
+            self.arena = None
+        models = [m for m in (self.left_model, self.opponent) if m is not None]
+        if models:
+            self.adapter.drop_actors(models)
+            self.left_model = self.opponent = None
+            models.clear()
+            if self.adapter.device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    def models(self, left, right):
+        if self.left_model is None:
+            self.left_model = load_entrant(self.adapter, _checkpoint(left))
+        checkpoint = _checkpoint(right)
+        signature = checkpoint.get("signature") if isinstance(checkpoint, dict) else None
+        if signature is not None and signature == self.signature:
+            verify_policy(checkpoint, self.adapter, evaluation=True)
+            self.opponent.load_state_dict(checkpoint["model"])
+            opponent = self.opponent
+        else:
+            if self.opponent is not None:
+                self.adapter.drop_actors([self.opponent])
+            opponent = self.opponent = load_entrant(self.adapter, checkpoint)
+            self.signature = signature
+        return self.left_model, opponent
+
+    def reset(self, opening, seed):
+        paired = OpeningPlan(opening.seeds * 2, opening.decks * 2)
+        if self.arena is not None and len(self.arena.seeds) != len(paired.seeds):
+            self.arena.close()
+            self.arena = None
+        if self.arena is None:
+            self.arena = self.adapter.session(len(paired.seeds), seed, opening=paired)
+        else:
+            self.arena.reset_episode(seed, shaping=False, opening=paired)
+        self.arena.check_paired_opening()
+        return self.arena
+
+
+def _checkpoint(source):
+    if hasattr(source, "read"):
+        source.seek(0)
+        return torch.load(source, map_location="cpu", weights_only=True)
+    return source
+
+
+def _play(adapter, models, arena, pairs, seed, temperature):
+    streams = [[device_generator(seed + seat + 1) for seat in range(2)] for _ in range(2)]
+    done = np.zeros(2 * pairs, dtype=bool)
+    scores = np.empty(2 * pairs)
+    orders = np.zeros((4 * pairs, len(adapter.head_names)), dtype=np.int64)
+    for _ in range(adapter.max_steps):
+        public = arena.observe().public
+        live = (np.flatnonzero(~done[:pairs]), pairs + np.flatnonzero(~done[pairs:]))
+        orders.fill(0)
+        for i, model in enumerate(models):
+            # Blue rows first, then red. A policy sees the same row order when
+            # entrants exchange names. Each leg keeps its own physical-seat RNG.
+            blue, red = 2 * live[i], 2 * live[1 - i] + 1
+            seats = np.concatenate((blue, red))
+            obs = take_fields(public, seats)
+            if isinstance(model, str):
+                orders[seats] = arena.bot(model, obs, seats)
+            else:
+                uniforms = torch.cat([torch.rand((len(rows), 2), device="cpu", generator=generator)
+                                      for rows, generator in ((blue, streams[i][0]), (red, streams[1 - i][1]))])
+                capacity = min(2 * pairs, 16) if len(seats) <= 16 else 2 * pairs
+                out = adapter.act(model, obs, None, temperature, uniforms=uniforms, graph_rows=capacity)
+                orders[seats] = out.actions.cpu().numpy()
+        step = arena.step(orders)
+        fresh = ~done & step.done
+        scores[fresh] = step.score[fresh]
+        done |= fresh
+        if done.all():
+            break
+    else:
+        raise RuntimeError(f"Match ended with {int((~done).sum())} missing verdicts")
+    if not np.isin(scores, [0, .5, 1]).all():
+        raise RuntimeError("Match produced a score outside win/draw/loss")
+    scores[pairs:] = 1 - scores[pairs:]
+    return scores.reshape(2, pairs)
+
+
 @torch.inference_mode()
 def match(adapter, left, right, *, pairs: int, seed: int, temperature: float = 1.0,
-          cache: Path | None = None) -> MatchResult:
+          cache: Path | None = None, series=None) -> MatchResult:
     if pairs <= 0 or seed < 0 or not np.isfinite(temperature) or temperature < 0:
         raise ValueError("Expected positive pairs, a nonnegative seed and a finite nonnegative temperature")
     opening = opening_plan(adapter, pairs, seed)
     cache_file = None
     reverse_cache = False
-    entrants = (left, right)
-    if cache is not None:
+    with closing(MatchSeries(adapter, left)) if series is None else nullcontext(series) as resources:
+        same_path = isinstance(left, (Path, str)) and left == resources.left
+        if resources.adapter is not adapter or (resources.left is not left and not same_path):
+            raise ValueError("Match series belongs to a different adapter or entrant")
         with ExitStack() as files:
-            block, sources = zip(*(_cache_entrant(entrant, files) for entrant in entrants), strict=True)
-            if all(block):
-                reverse_cache = block[0] > block[1]
-                identity = dict(entrants=sorted(block), runtime=adapter.evaluation_identity(), pairs=pairs,
-                                seed=seed, temperature=temperature, opening=vars(opening), version=5)
-                key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-                cache_file = cache / f"{key}.json"
-                if cache_file.is_file():
-                    result = MatchResult(**read_json(cache_file))
-                    return result.reversed() if reverse_cache else result
-            entrants = tuple(torch.load(source, map_location="cpu", weights_only=True) if hasattr(source, "read")
-                             else source for source in sources)
-    previous_graphs = getattr(adapter, "_use_graphs", None)
-    if previous_graphs is not None:
-        adapter._use_graphs = False
-    models = []
-    legs = []
-    start = None
-    try:
-        for entrant in entrants:
-            models.append(load_entrant(adapter, entrant))
-        for reverse in (False, True):
-            with closing(adapter.session(pairs, seed, opening=opening)) as arena:
-                fingerprint = arena.opening_fingerprint()
-                if start is not None and fingerprint != start:
-                    raise RuntimeError("Paired CR openings differ after switching policy seats")
-                start = fingerprint
-                done = np.zeros(pairs, dtype=bool)
-                score = np.zeros(pairs, dtype=float)
-                generators = [device_generator(seed + i + 1) for i in range(2)]
-                for _ in range(adapter.max_steps):
-                    public = arena.observe().public
-                    orders = np.zeros((pairs * 2, len(adapter.head_names)), dtype=np.int64)
-                    games = np.flatnonzero(~done)
-                    for i, model in enumerate(models):
-                        seat = i ^ reverse
-                        seats = 2 * games + seat
-                        obs = take_fields(public, seats)
-                        if isinstance(model, str):
-                            orders[seats] = arena.bot(model, obs, seats)
-                        else:
-                            out = adapter.act(model, obs, generators[seat], temperature)
-                            orders[seats] = out.actions.cpu().numpy()
-                    step = arena.step(orders)
-                    fresh = ~done & step.done
-                    score[fresh] = 1 - step.score[fresh] if reverse else step.score[fresh]
-                    done |= fresh
-                    if done.all():
-                        break
-                else:
-                    raise RuntimeError(f"Match ended with {int((~done).sum())} missing verdicts")
-                if not np.isin(score, [0, 0.5, 1]).all():
-                    raise RuntimeError("Match produced a score outside win/draw/loss")
-                legs.append(score)
-    finally:
-        if previous_graphs is not None:
-            adapter._use_graphs = previous_graphs
-        adapter.drop_actors(models)
-        models.clear()
-        model = out = None
-        if adapter.device.type == "cuda":
-            torch.cuda.empty_cache()
-    scores = np.stack(legs)
-    counts = _outcomes(scores)
+            if cache is not None:
+                if resources.left_source is None:
+                    resources.left_source = _cache_entrant(left, resources.files)
+                left_hash, left = resources.left_source
+                right_hash, right = _cache_entrant(right, files)
+                if left_hash and right_hash:
+                    reverse_cache = left_hash > right_hash
+                    identity = dict(entrants=sorted((left_hash, right_hash)), runtime=adapter.evaluation_identity(),
+                                    pairs=pairs, seed=seed, temperature=temperature, opening=vars(opening), version=6)
+                    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+                    cache_file = cache / f"{key}.json"
+                    if cache_file.is_file():
+                        result = MatchResult(**read_json(cache_file))
+                        return result.reversed() if reverse_cache else result
+            legs = _play(adapter, resources.models(left, right), resources.reset(opening, seed),
+                         pairs, seed, temperature)
+    counts = _outcomes(legs)
     breakdown = None
     if adapter.config.environment.deck == "classic6":
         names = {CLASSIC_DECKS[name]: name for name in CLASSIC6}

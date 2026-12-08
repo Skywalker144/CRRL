@@ -96,7 +96,6 @@ class Adapter:
         self.bots = ("ScriptedBot", "PekkaBot") if deck == "pekka-bridge" else ("ScriptedBot",)
         self._blueprint = None
         self._actors = {}
-        self._use_graphs = True
 
     def blueprint(self):
         if self._blueprint is None:
@@ -171,14 +170,17 @@ class Adapter:
                     F.pad(mask, (0, 0, 1, 0)), inactive_prefix=1)
         return ActionTree.from_logits(cmd, legal, head)
 
-    def act(self, model, obs, generator, temperature=1.0):
-        if self.config.train.cuda_graph and self._use_graphs and self.device.type == "cuda" and temperature == 1.0:
+    def act(self, model, obs, generator, temperature=1.0, *, uniforms=None, graph_rows=None):
+        capture = graph_rows is not None or self.config.train.cuda_graph
+        if capture and self.device.type == "cuda" and temperature == 1.0:
             actor = self._actors.get(model)
             if actor is None:
                 actor = self._actors[model] = Actor(model, self.device, bf16=self.config.train.bf16)
             rows = len(obs["ent"])
-            uniform = torch.rand((rows, 2), generator=generator, device="cpu").numpy()
-            action, logp, value, shape = actor(obs, uniform, padded_rows=max(8, 1 << (rows - 1).bit_length()))
+            if uniforms is None:
+                uniforms = torch.rand((rows, 2), generator=generator, device="cpu")
+            capacity = graph_rows or max(8, 1 << (rows - 1).bit_length())
+            action, logp, value, shape = actor(obs, uniforms.numpy(), padded_rows=capacity)
             return PolicyOutput(action, logp, value, shape=shape)
         pred = self.forward(model, tensors(obs, self.device))
         cmd = pred.policy.cmd
@@ -188,7 +190,9 @@ class Adapter:
             actions = pred.policy.sample(temperature=0)
             behavior = torch.zeros_like(actions, dtype=cmd.dtype)
         else:
-            uniforms = torch.rand((len(cmd), 2), generator=generator, device="cpu").to(cmd.device)
+            if uniforms is None:
+                uniforms = torch.rand((len(cmd), 2), generator=generator, device="cpu")
+            uniforms = uniforms.to(cmd.device)
             if temperature != 1:
                 cmd = ((cmd - cmd.amax(-1, keepdim=True)) / temperature).log_softmax(-1)
                 pos = ((pos - pos.amax(-1, keepdim=True)) / temperature).log_softmax(-1)
