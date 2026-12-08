@@ -327,6 +327,9 @@ class Trainer:
         assignment = np.zeros(rows, dtype=np.int64)
         mixture_counts = self.assign(np.arange(games), assignment, mixture or opponents, historical_ratio)
         seat_opponents = [None if label == 0 else opponents[label - 1].file for label in assignment]
+        seat_groups = tuple(np.flatnonzero(assignment == label) for label in range(len(models)))
+        act_group = getattr(adapter, "act_group", None)
+        actions_only_opponents = self.config.selfplay.league_mode == "pfsp" and not vtrace and reference is None
         seed = native_seed(self.rng)
         if self._episode_session is None:
             self._episode_session = adapter.training_session(games, seed, shaping=shape_w > 0)
@@ -350,8 +353,8 @@ class Trainer:
             staged = []
             seen_actors = set()
             offset = 0
-            for label, model in enumerate(models):
-                seats = np.flatnonzero(live & (assignment == label))
+            for label, (model, group) in enumerate(zip(models, seat_groups, strict=True)):
+                seats = group[live[group]]
                 if not len(seats):
                     continue
                 if self._fixed_slots and model in seen_actors:
@@ -359,24 +362,32 @@ class Trainer:
                     transfers.wait()
                 if self._fixed_slots:
                     seen_actors.add(model)
-                out = adapter.act(model, take_fields(frame.public, seats), self.generator,
-                                  train.behavior_temperature)
+                if act_group is None:
+                    out = adapter.act(model, take_fields(frame.public, seats), self.generator,
+                                      train.behavior_temperature)
+                else:
+                    out = act_group(model, frame.public, seats, self.generator, train.behavior_temperature)
                 positions = slice(offset, offset + len(seats))
                 offset += len(seats)
                 transfers.send("actions", positions, out.actions)
-                transfers.send("logp", positions, out.logp)
-                if vtrace and out.behavior_logp is not None:
+                keep_stats = label == 0 or not actions_only_opponents
+                has_behavior = keep_stats and vtrace and out.behavior_logp is not None
+                has_shape = keep_stats and shape is not None and out.shape is not None
+                if keep_stats:
+                    transfers.send("logp", positions, out.logp)
+                    transfers.send("value", positions, out.value)
+                if has_behavior:
                     transfers.send("behavior", positions, out.behavior_logp)
-                transfers.send("value", positions, out.value)
-                has_shape = shape is not None and out.shape is not None
                 if has_shape:
                     transfers.send("shape", positions, out.shape)
-                staged.append((seats, positions, out.behavior_logp is not None, has_shape))
+                staged.append((seats, positions, keep_stats, has_behavior, has_shape))
             session.record_targets()
             transfers.wait()
             result_fields = transfers.arrays
-            for seats, positions, has_behavior, has_shape in staged:
+            for seats, positions, keep_stats, has_behavior, has_shape in staged:
                 step_actions[seats] = result_fields["actions"][positions]
+                if not keep_stats:
+                    continue
                 logp[seats] = result_fields["logp"][positions]
                 if vtrace:
                     behavior[seats] = result_fields["behavior"][positions] if has_behavior else logp[seats]
@@ -483,7 +494,8 @@ class Trainer:
                 advantage += returns.vtrace_returns(zero, rewards, ends, lam=train.lambda_a, **correction)[1]
             else:
                 advantage += returns.lambda_returns(zero, rewards, ends, train.lambda_a)
-        stats = dict(episodes=len(completed), decisions=int(active.sum()))
+        stats = dict(episodes=len(completed), decisions=int(active.sum()),
+                     selectable_decisions=int(choice_active.sum()))
         if completed:
             stats["draw_rate"] = float(np.mean([s == 0.5 for s in completed]))
         if mixture:
@@ -558,6 +570,10 @@ class Trainer:
                  if self.device.type == "cuda" and train.epochs > 1 else None)
         cache_refs = not (cfg.magnet_mode.startswith("emagnet_") and cfg.magnet_ema_interval == "step")
         prepare_inputs = getattr(self.net, "prepare_inputs", None)
+        forward_policy = getattr(adapter, "forward_policy", None)
+        if forward_policy is None:
+            def forward_policy(model, public):
+                return adapter.forward(model, public).policy
         for epoch in range(train.epochs):
             replay = epoch > 0 and cache is not None and cache.storage is not None
             batches = self.batches(rollout)
@@ -575,10 +591,10 @@ class Trainer:
 
                 with torch.no_grad():
                     if not replay:
-                        old_tree = adapter.forward(old, public).policy
+                        old_tree = forward_policy(old, public)
                     refs = ()
                     if not rnad and not (replay and cache_refs):
-                        refs = tuple(adapter.forward(model, public).policy for model in references)
+                        refs = tuple(forward_policy(model, public) for model in references)
                     if epoch == 0 and cache is not None and cache.filling:
                         cache.add(index, (old_tree, *refs) if cache_refs else (old_tree,))
                 pred = adapter.forward(self.net, public, auxiliary=bool(train.auxiliary_weight),
@@ -632,7 +648,9 @@ class Trainer:
                         ema_kl = chain_kl(current, refs[0])
                 magnet_loss = magnets.loss(magnet_cfg, current, refs, alpha, reverse_kl=ema_kl, mask=choice_w)
                 with torch.set_grad_enabled(use_barrier or cfg.exploration == "entropy_floor"):
-                    entropy, shares = current.entropy(detach_weights=cfg.exploration == "entropy_barrier")
+                    conditional_entropies = current.conditional_entropies()
+                    entropy, shares = current.entropy(detach_weights=cfg.exploration == "entropy_barrier",
+                                                      conditional=conditional_entropies)
                 loss = policy_loss + train.value_weight * value_loss + magnet_loss
                 cap_loss = None
                 if rollout.cap_wait_exposure is not None:
@@ -687,7 +705,8 @@ class Trainer:
                         values[f"entropy_{head}"] = ent.mean()
                         values[f"cond_entropy_{head}"] = MetricRatio(ent.sum(), share.sum())
                     if hasattr(adapter, "extra_metrics"):
-                        values.update(adapter.extra_metrics(current, public, actions))
+                        values.update(adapter.extra_metrics(current, public, actions,
+                                                            conditional_entropies=conditional_entropies))
                     idle = adapter.idle(actions)
                     active_action = ~idle
                     if valid is not None:
