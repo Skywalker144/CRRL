@@ -301,7 +301,7 @@ class BattleNetV4(PublicFeatures, nn.Module):
         return ((query @ linear).float() / math.sqrt(self.linear_keys)
                 + residual.float() / math.sqrt(self.nonlinear_keys))
 
-    def forward(self, z, with_aux=False, with_shape=False, with_command_features=False):
+    def forward(self, z, with_aux=False, with_shape=False, with_command_features=False, *, with_value=True):
         sc = z["scalars"].float()
         context, enemy_visible = self.encode_context(z, sc)
         board, own, meta = self.trunk(z, context, enemy_visible)
@@ -314,9 +314,11 @@ class BattleNetV4(PublicFeatures, nn.Module):
         policy, value, aux = meta.unbind(1)
         flat = board.flatten(2)
         policy_grid, value_grid = self.board_meta(pooling(flat, -1)).chunk(2, dim=-1)
-        policy, value = policy + policy_grid, value + value_grid
+        policy = policy + policy_grid
         policy = policy + self.policy_context(policy)
-        value = value + self.value_context(value)
+        if with_value or with_shape:
+            value = value + value_grid
+            value = value + self.value_context(value)
         pos = masked_logs(self.placement(board, slots), mask)
         legal = mask.any(-1)
         n = legal.sum(-1, keepdim=True)
@@ -333,7 +335,7 @@ class BattleNetV4(PublicFeatures, nn.Module):
         wait = wait + self.board_command(evidence.sum(dim=1) / n.clamp_min(1)).float()
         slot = (self.slot_command(slots) + self.board_slot(evidence)).squeeze(-1).float()
         cmd = command_logs(wait, slot, legal, n, self.wait_reference, self.slot_floor)
-        outputs = cmd, pos, self.value(value).squeeze(-1).float(), mask
+        outputs = cmd, pos, self.value(value).squeeze(-1).float() if with_value else None, mask
         if with_aux and self.auxiliary:
             aux = aux + self.aux_context(aux)
             query = self.card_query(aux).reshape(len(aux), 6, 32)
