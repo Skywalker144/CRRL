@@ -29,6 +29,37 @@ def test_every_builtin_profile():
         assert launch_plan(profile, updates=1)[2] == 1
 
 
+@pytest.mark.parametrize("overrides", [
+    {"pfsp_adaptive": True},
+    {"pfsp_forget_rate": 0.01},
+    {"league_mode": "pfsp", "historical_ratio_min": 0.6, "historical_ratio_max": 0.4},
+    {"league_mode": "pfsp", "pfsp_adaptive": True, "historical_ratio_min": 0.3},
+    {"league_mode": "pfsp", "pfsp_target_score": 1},
+    {"league_mode": "pfsp", "pfsp_adaptive_gain": -1},
+    {"league_mode": "pfsp", "pfsp_forget_rate": 1},
+])
+def test_invalid_pfsp_controls(overrides):
+    cfg, _ = load_profile("configs/checks/cr_smoke")
+    raw = cfg.serializable()
+    raw["selfplay"].update(overrides)
+    with pytest.raises(ValueError):
+        Config.from_dict(raw)
+
+
+def test_config_rejects_unknown_and_missing_required_selfplay_fields():
+    cfg, _ = load_profile("configs/checks/cr_smoke")
+    raw = cfg.serializable()
+    del raw["selfplay"]["pfsp_adaptive"]
+    assert Config.from_dict(raw) == cfg
+    raw["selfplay"]["pfsp_adaptiv"] = True
+    with pytest.raises(ValueError, match="Invalid fields in selfplay"):
+        Config.from_dict(raw)
+    del raw["selfplay"]["pfsp_adaptiv"]
+    del raw["selfplay"]["league_mode"]
+    with pytest.raises(ValueError, match="Invalid fields in selfplay"):
+        Config.from_dict(raw)
+
+
 def test_include_order_local_and_display_groups(tmp_path):
     part = tmp_path / "part.cfg"
     part.write_text("[train]\nsteps = 2\n")
