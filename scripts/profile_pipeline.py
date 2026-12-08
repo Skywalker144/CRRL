@@ -332,9 +332,7 @@ def main():
                cudnn_allow_tf32=torch.backends.cudnn.allow_tf32,
                cudnn_benchmark=torch.backends.cudnn.benchmark))
     snapshot_source(args.output, ROOT, config.run.device)
-    scratch = ROOT / "tmp"
-    scratch.mkdir(exist_ok=True)
-    with TemporaryDirectory(dir=scratch, prefix="pipeline-") as folder:
+    with TemporaryDirectory(dir=args.output, prefix="pipeline-") as folder:
         try:
             profile(args, config, Path(folder))
         except torch.OutOfMemoryError as error:
