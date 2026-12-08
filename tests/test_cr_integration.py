@@ -79,7 +79,9 @@ def test_cr_cuda_graph_training_and_p2sro(tmp_path, monkeypatch):
     pipeline = replace(base, selfplay=settings)
     root = tmp_path / "pipeline"
     assert run(pipeline, root, 1, None, weights=folder / "latest.pt") == 0
-    assert run(pipeline, root, 3, None, resume=True) == 0
+    moved = replace(pipeline, environment=replace(pipeline.environment, threads=2))
+    assert run(moved, root, 3, None, resume=True) == 0
+    assert read_json(root / "config.json")["environment"]["threads"] == 2
     journal = read_json(root / "p2sro.json")
     assert journal["update"] == 3 and len(journal["population"]) >= 2
     assert journal["nash"]["duality_gap"] < 1e-7
