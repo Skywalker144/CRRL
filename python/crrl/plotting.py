@@ -19,42 +19,18 @@ REFERENCE = "#768398"
 LEGEND_BG = "#21252b"
 COLORS = ("#61afef", "#98c379", "#e5c07b", "#e06c75", "#c678dd", "#56b6c2", "#d19a66", "#a3a9f5")
 DECK_LABELS = {
-    "hog-cycle": "2.6 野猪", "log-bait": "自闭飞桶", "xbow": "2.9 速弩",
-    "pekka-bridge": "皮卡槌", "golem-night-witch": "石头暗夜", "lava-balloon": "狗球",
+    "hog-cycle": "2.6 Hog", "log-bait": "Log Bait", "xbow": "2.9 X-Bow",
+    "pekka-bridge": "PEKKA Bridge", "golem-night-witch": "Golem NW", "lava-balloon": "LavaLoon",
 }
 
 
 def pyplot():
     import matplotlib
     matplotlib.use("Agg")
-    from matplotlib import font_manager, pyplot as plt
+    from matplotlib import pyplot as plt
 
-    installed = {font.name for font in font_manager.fontManager.ttflist}
-    if "Noto Sans CJK SC" not in installed and "Noto Sans CJK JP" in installed:
-        try:
-            from fontTools.ttLib import TTCollection
-
-            source = Path(font_manager.findfont("Noto Sans CJK JP"))
-            if source.suffix.lower() == ".ttc":
-                target = Path(matplotlib.get_cachedir()) / "NotoSansCJK-SC.otf"
-                if not target.exists():
-                    collection = TTCollection(source, lazy=True)
-                    try:
-                        face = next((f for f in collection.fonts if f["name"].getBestFamilyName() == "Noto Sans CJK SC"), None)
-                        if face is not None:
-                            atomic(target, face.save)
-                    finally:
-                        collection.close()
-                if target.exists():
-                    font_manager.fontManager.addfont(target)
-                    installed.add("Noto Sans CJK SC")
-        except Exception:
-            pass
-    candidates = ("Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", "WenQuanYi Zen Hei",
-                  "Noto Sans CJK JP", "DejaVu Sans")
-    families = [name for name in candidates if name in installed] or ["DejaVu Sans"]
     plt.rcParams.update({
-        "font.family": families,
+        "font.family": ["DejaVu Sans"],
         "axes.unicode_minus": False,
         "figure.facecolor": CANVAS,
         "axes.facecolor": BACKGROUND,
@@ -127,7 +103,7 @@ def _legend(ax, handles, columns=None):
         ax.legend(handles=handles, loc="best", fontsize=8, ncols=columns or (2 if len(handles) > 4 else 1))
 
 
-def _setup_axes(ax, xlabel="更新轮次"):
+def _setup_axes(ax, xlabel="Update"):
     from matplotlib.ticker import MaxNLocator
 
     ax.set_xlabel(xlabel)
@@ -137,8 +113,8 @@ def _setup_axes(ax, xlabel="更新轮次"):
 
 
 def _series(ax, title, data, keys, *, normalized=False, percent=False, fmt=None, right=(),
-            right_normalized=False, right_percent=False, right_fmt=None, xlabel="更新轮次",
-            legend_columns=None, pending="等待数据"):
+            right_normalized=False, right_percent=False, right_fmt=None, xlabel="Update",
+            legend_columns=None, pending="Awaiting data"):
     from matplotlib.ticker import PercentFormatter
 
     ax.set_title(title, loc="left", fontsize=11, fontweight="semibold", pad=6)
@@ -196,9 +172,9 @@ def _load_config(output: Path) -> dict:
 def _status_line(cfg: dict, rows: list[dict], main_rows: list[dict]) -> str:
     latest = rows[-1] if rows else {}
     latest_main = main_rows[-1] if main_rows else latest
-    parts = [f"第 {latest.get('update', 0):,} 轮"]
+    parts = [f"Update {latest.get('update', 0):,}"]
     if latest.get("elapsed") is not None:
-        parts.append(f"已运行 {latest['elapsed'] / 3600:.2f}h")
+        parts.append(f"Elapsed {latest['elapsed'] / 3600:.2f}h")
     env = cfg.get("environment") or {}
     if env.get("deck"):
         parts.append(env["deck"])
@@ -209,11 +185,11 @@ def _status_line(cfg: dict, rows: list[dict], main_rows: list[dict]) -> str:
     if latest_main.get("lr") is not None:
         parts.append(f"lr={latest_main['lr']:.2e}")
     if latest_main.get("env_steps_per_sec") is not None:
-        parts.append(f"吞吐 {latest_main['env_steps_per_sec']:,.0f} 步/秒")
+        parts.append(f"{latest_main['env_steps_per_sec']:,.0f} env steps/s")
     elif latest_main.get("decisions") and latest_main.get("sample_seconds"):
         total = (latest_main.get("sample_seconds") or 0.0) + (latest_main.get("train_seconds") or 0.0)
         if total > 0:
-            parts.append(f"决策 {latest_main['decisions'] / total:,.0f}/秒")
+            parts.append(f"{latest_main['decisions'] / total:,.0f} decisions/s")
     return " · ".join(parts)
 
 
@@ -262,7 +238,7 @@ def plot_evaluation(output, cfg, rows, main_rows, reports):
                                        hardest_update=number, hardest_name=name))
 
     def plot(plt):
-        fig, ax = _grid_figure(plt, 2, 2, "固定种子评测与种群博弈", status, cell_w=6.2, cell_h=4.0)
+        fig, ax = _grid_figure(plt, 2, 2, "Fixed-Seed Evaluation & Population Meta-Game", status, cell_w=6.2, cell_h=4.0)
         names = sorted({name for _, report in reports for name, r in report.items() if "checkpoint" not in r})
         handles = []
         for i, name in enumerate(names):
@@ -283,32 +259,32 @@ def plot_evaluation(output, cfg, rows, main_rows, reports):
                     ax[0].vlines(x, low, high, color=color, alpha=0.55, lw=1.4)
                 else:
                     ax[0].fill_between(x, low, high, color=color, alpha=0.16)
-        ax[0].set_title("EMA 对固定脚本胜率（含 95% 配对区间）", loc="left", fontsize=11, fontweight="semibold")
+        ax[0].set_title("EMA Win Rate vs Scripted Bots (95% Paired CI)", loc="left", fontsize=11, fontweight="semibold")
         ax[0].set_ylim(0.0, 1.0)
         ax[0].yaxis.set_major_formatter(PercentFormatter(1.0))
         ax[0].axhline(0.5, ls="--", c=REFERENCE, lw=1.0)
         _setup_axes(ax[0])
         _legend(ax[0], handles)
         if not handles:
-            ax[0].text(0.5, 0.5, "等待脚本评测", ha="center", va="center", color=REFERENCE,
+            ax[0].text(0.5, 0.5, "Awaiting bot evaluation", ha="center", va="center", color=REFERENCE,
                        transform=ax[0].transAxes)
 
-        _series(ax[1], "全局 Bradley–Terry Elo", timeline, (("global_elo", "全局 Elo"),),
-                fmt=".0f", pending="等待历史快照")
-        _series(ax[2], "种群纳什均衡可利用度", timeline,
-                (("restricted_gap", "受限纳什间隔"), ("worst_response_adv", "最新 EMA 最坏对策劣势")),
-                percent=True, pending="等待历史快照")
+        _series(ax[1], "Global Bradley–Terry Elo", timeline, (("global_elo", "Global Elo"),),
+                fmt=".0f", pending="Awaiting snapshots")
+        _series(ax[2], "Population Nash Exploitability", timeline,
+                (("restricted_gap", "Restricted Nash Gap"), ("worst_response_adv", "Worst-Response Adv.")),
+                percent=True, pending="Awaiting snapshots")
         ax[2].axhline(0.0, ls="--", c=REFERENCE, lw=1.0)
         ax[2].set_ylim(bottom=0.0)
-        _series(ax[3], "EMA 对历史快照得分率（防退化监控）", historical,
-                (("hist_mean_score", "平均历史得分"), ("hist_min_score", "最差历史得分")),
-                normalized=True, pending="等待历史快照")
+        _series(ax[3], "EMA Score vs Historical Snapshots", historical,
+                (("hist_mean_score", "Mean Score"), ("hist_min_score", "Min Score")),
+                normalized=True, pending="Awaiting snapshots")
         ax[3].axhline(0.5, ls="--", c=REFERENCE, lw=1.0)
         hardest = next((r for r in reversed(historical) if r.get("hist_min_score") is not None), None)
         if hardest:
             number = hardest.get("hardest_update")
-            label = f"第 {number} 轮" if number is not None else hardest.get("hardest_name", "历史对手")
-            ax[3].text(0.98, 0.04, f"最难快照 · {label} · 得分 {hardest['hist_min_score']:.1%}",
+            label = f"Update {number}" if number is not None else hardest.get("hardest_name", "History")
+            ax[3].text(0.98, 0.04, f"Hardest · {label} · Score {hardest['hist_min_score']:.1%}",
                        ha="right", va="bottom", transform=ax[3].transAxes, fontsize=8.5,
                        bbox=dict(facecolor=LEGEND_BG, edgecolor=BORDER, alpha=0.9))
         return fig
@@ -335,7 +311,7 @@ def _matchup_heatmap(fig, ax, latest, pending):
     from matplotlib.colors import LinearSegmentedColormap
     from matplotlib.ticker import PercentFormatter
 
-    title = "有向对局得分矩阵"
+    title = "Directed Matchup Score Matrix"
     if latest is None:
         ax.set_title(title, loc="left", fontsize=11, fontweight="semibold")
         ax.set_axis_off()
@@ -343,7 +319,7 @@ def _matchup_heatmap(fig, ax, latest, pending):
         return
     update, name, values = latest
     matrix = np.ma.masked_invalid(values)
-    ax.set_title(f"{title} · 第 {update:,} 轮 · {name}", loc="left", fontsize=11, fontweight="semibold")
+    ax.set_title(f"{title} · Update {update:,} · {name}", loc="left", fontsize=11, fontweight="semibold")
     cmap = LinearSegmentedColormap.from_list("matchup_score", ("#a14550", BACKGROUND, "#3f765b"))
     cmap.set_bad(CANVAS)
     heat = ax.imshow(matrix, vmin=0, vmax=1, cmap=cmap, aspect="auto", interpolation="nearest")
@@ -359,8 +335,8 @@ def _matchup_heatmap(fig, ax, latest, pending):
                                       zip(labels, matrix.mean(axis=0), strict=True)])
     ax.set_yticks(range(len(labels)), [f"{label}  {mean_label(mean)}" for label, mean in
                                       zip(labels, matrix.mean(axis=1), strict=True)])
-    ax.set_xlabel("对手卡组 · 列均分")
-    ax.set_ylabel("我方卡组 · 行均分")
+    ax.set_xlabel("Opponent Deck · Col Mean")
+    ax.set_ylabel("Own Deck · Row Mean")
     for (i, j), value in np.ndenumerate(values):
         if np.isfinite(value):
             ax.text(j, i, f"{value:.0%}", ha="center", va="center", color="#f0f2f6")
@@ -388,26 +364,26 @@ def plot_multideck(output, cfg, rows, main_rows, reports):
     status = _status_line(cfg, rows or [{"update": reports[-1][0] if reports else 0}], main_rows)
     keys = tuple((deck, DECK_LABELS[deck]) for deck in CLASSIC6)
     fine = tuple((f"aux_deck_acc_rev{suffix}", label) for suffix, label in
-                 (("0", "0 张"), ("1", "1 张"), ("2", "2 张"), ("3", "3 张"), ("4p", "≥4 张")))
-    coarse = (("aux_deck_acc_rev0_3", "0–3 张"), ("aux_deck_acc_rev4_7", "4–7 张"),
-              ("aux_deck_acc_rev8_8", "8 张"))
+                 (("0", "0 rev"), ("1", "1 rev"), ("2", "2 rev"), ("3", "3 rev"), ("4p", "≥4 rev")))
+    coarse = (("aux_deck_acc_rev0_3", "0–3 rev"), ("aux_deck_acc_rev4_7", "4–7 rev"),
+              ("aux_deck_acc_rev8_8", "8 rev"))
     aux = fine if _has(main_rows, *(key for key, _ in fine)) else coarse
-    pending = "等待有向多卡组评测"
+    pending = "Awaiting directed multideck evaluation"
 
     def plot(plt):
-        fig, ax = _grid_figure(plt, 2, 3, "多卡组评测与训练诊断", status, cell_w=5.2, cell_h=4.1,
+        fig, ax = _grid_figure(plt, 2, 3, "Multi-Deck Evaluation & Diagnostics", status, cell_w=5.2, cell_h=4.1,
                                mosaic=(("script", "matrix", "matrix"), ("score", "cap", "aux")))
-        _series(ax["script"], "分卡组对固定脚本得分率", script_rows, keys, normalized=True,
-                pending="等待覆盖全部对手卡组的脚本评测" if script_rows else pending)
+        _series(ax["script"], "Score vs Scripted Bot by Deck", script_rows, keys, normalized=True,
+                pending="Awaiting full-deck bot evaluation" if script_rows else pending)
         _matchup_heatmap(fig, ax["matrix"], latest, pending)
-        for panel, metric, title in (("score", "deck_score", "自博弈分卡组得分率"),
-                                     ("cap", "deck_at_cap", "自博弈分卡组满费率")):
+        for panel, metric, title in (("score", "deck_score", "Self-Play Score by Deck"),
+                                     ("cap", "deck_at_cap", "Self-Play Cap-Elixir Rate by Deck")):
             data = [{"update": row["update"], **(row.get(metric) or {})} for row in main_rows]
             _series(ax[panel], title, data, keys, normalized=True)
         for panel in ("script", "score"):
             if ax[panel].lines:
                 ax[panel].axhline(0.5, ls="--", c=REFERENCE, lw=1.0)
-        _series(ax["aux"], "敌方卡组识别精度 · 按已亮牌数", main_rows, aux, normalized=True)
+        _series(ax["aux"], "Enemy Deck Accuracy by Revealed Cards", main_rows, aux, normalized=True)
         return fig
 
     figure(output / "plots" / "multideck.png", plot)
@@ -420,7 +396,7 @@ def plot_training(output, rows, cfg, status, role_tag):
     def plot(plt):
         from matplotlib.ticker import StrMethodFormatter
 
-        fig, ax = _grid_figure(plt, 3, 4, f"训练诊断{role_tag}", status)
+        fig, ax = _grid_figure(plt, 3, 4, f"Training Diagnostics{role_tag}", status)
 
         def series(panel, title, keys, **kwargs):
             return _series(ax[panel], title, rows, keys, **kwargs)
@@ -428,28 +404,28 @@ def plot_training(output, rows, cfg, status, role_tag):
         def reference(panel, value):
             ax[panel].axhline(value, ls="--", c=REFERENCE, lw=1.0)
 
-        series(0, "总损失与策略损失", (("loss", "总损失"),), right=(("policy_loss", "策略损失"),))
+        series(0, "Total & Policy Loss", (("loss", "Total Loss"),), right=(("policy_loss", "Policy Loss"),))
         values = [r | {"actor_bce": r.get("actor_value_bce", r.get("value_bce"))} for r in rows]
         keys = (("actor_bce", "Actor BCE"),)
-        _series(ax[1], "价值预测 BCE", values, keys)
+        _series(ax[1], "Value Prediction BCE", values, keys)
 
         if _has(rows, "aux_cycle_acc", "aux_hand_acc", "aux_cycle_acc_rev8",
                 "aux_hand_acc_rev4", "aux_elixir_mae"):
-            series(2, "辅助表征精度与圣水误差",
-                   (("aux_cycle_acc", "8 卡循环"), ("aux_hand_acc", "Top-4 手牌"),
-                    ("aux_deck_acc", "Top-8 卡组"),
-                    ("aux_cycle_acc_rev8", "循环 · 已亮 8 张"), ("aux_hand_acc_rev4", "手牌 · 已亮 ≥4 张")),
-                   normalized=True, right=(("aux_elixir_mae", "圣水差 MAE"),))
+            series(2, "Auxiliary Accuracy & Elixir Error",
+                   (("aux_cycle_acc", "8-Card Cycle"), ("aux_hand_acc", "Top-4 Hand"),
+                    ("aux_deck_acc", "Top-8 Deck"),
+                    ("aux_cycle_acc_rev8", "Cycle (8 rev)"), ("aux_hand_acc_rev4", "Hand (≥4 rev)")),
+                   normalized=True, right=(("aux_elixir_mae", "Elixir Diff MAE"),))
         else:
-            series(2, "辅助表征监督", (("aux_loss", "辅助损失"),))
-        series(3, "锚定 KL 与 SGD 完成率", (("anchor_kl", "锚定 KL"),),
-               right=(("sgd_completion", "SGD 完成率"),), right_normalized=True)
+            series(2, "Auxiliary Supervision", (("aux_loss", "Aux Loss"),))
+        series(3, "Anchor KL & SGD Completion", (("anchor_kl", "Anchor KL"),),
+               right=(("sgd_completion", "SGD Completion"),), right_normalized=True)
         if train.get("kl_limit"):
             reference(3, train["kl_limit"])
 
-        head_kl = (("emagnet_kl_cmd", "指令"), ("emagnet_kl_pos", "落点"))
-        magnet_loss = () if _has(rows, *(key for key, _ in head_kl)) else (("magnet_loss", "磁铁损失"),)
-        series(4, "磁铁 KL（联合与分头）", (("emagnet_kl", "联合"), *head_kl), right=magnet_loss)
+        head_kl = (("emagnet_kl_cmd", "Command"), ("emagnet_kl_pos", "Position"))
+        magnet_loss = () if _has(rows, *(key for key, _ in head_kl)) else (("magnet_loss", "Magnet Loss"),)
+        series(4, "Magnet KL (Joint & Per-Head)", (("emagnet_kl", "Joint"), *head_kl), right=magnet_loss)
         if sp.get("magnet_mode", "none") != "none" and sp.get("magnet_warmup"):
             warmup = sp["magnet_warmup"] * (3 if role_tag else 1)
             if rows[-1]["update"] >= warmup * 0.5:
@@ -457,32 +433,33 @@ def plot_training(output, rows, cfg, status, role_tag):
 
         ent = [r | {"cmd_entropy": r.get("cond_entropy_cmd", r.get("entropy_cmd"))} for r in rows]
         norm = _has(rows, "norm_entropy_pos")
-        pos = ("norm_entropy_pos", "归一化落点") if norm else ("entropy_pos", "落点（nats）")
-        _series(ax[5], "策略熵与归一化落点熵" if norm else "指令与落点策略熵",
-                ent, (("cmd_entropy", "指令（nats）"),), right=(pos,), right_normalized=norm)
-        series(6, "RIPO / PPO 裁剪率", (("clip_fraction", "总体"), ("clip_idle", "空闲/等待"),
-                                       ("clip_active", "主动动作")), percent=True)
+        pos = ("norm_entropy_pos", "Norm. Position") if norm else ("entropy_pos", "Position (nats)")
+        _series(ax[5], "Policy & Normalized Position Entropy" if norm else "Command & Position Entropy",
+                ent, (("cmd_entropy", "Command (nats)"),), right=(pos,), right_normalized=norm)
+        series(6, "RIPO / PPO Clip Fraction", (("clip_fraction", "Total"), ("clip_idle", "Idle / WAIT"),
+                                               ("clip_active", "Active Play")), percent=True)
 
         grad, pfsp = 8, 9
-        series(7, "学习率与先验/塑形退火日程", (("lr", "学习率"),), fmt=".2e",
-               right=(("prior_cmd_alpha", "指令先验"), ("prior_slot_alpha", "手牌先验"),
-                      ("prior_pos_alpha", "落点先验"), ("slot_floor", "手牌下限"),
-                      ("shape_weight_scaled", "塑形 ×0.1")))
-        series(10, "单轮耗时拆分（秒）", (("sample_seconds", "采样"), ("train_seconds", "训练")), fmt=".2f")
-        throughput = (("env_steps_per_sec", "环境步/秒"),)
+        series(7, "LR & Prior / Shaping Schedule", (("lr", "LR"),), fmt=".2e",
+               right=(("prior_cmd_alpha", "Cmd Prior"), ("prior_slot_alpha", "Slot Prior"),
+                      ("prior_pos_alpha", "Pos Prior"), ("slot_floor", "Slot Floor"),
+                      ("shape_weight_scaled", "Shape ×0.1")))
+        series(10, "Update Wall Time Breakdown (s)", (("sample_seconds", "Sample"), ("train_seconds", "Train")), fmt=".2f")
+        throughput = (("env_steps_per_sec", "Env Steps/s"),)
         lr_panel = 7
         ax[lr_panel].ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
-        series(grad, "梯度范数", (("grad_norm", "裁剪前"),))
+        series(grad, "Gradient Norm", (("grad_norm", "Pre-Clip"),))
         if train.get("grad_clip"):
             reference(grad, train["grad_clip"])
-        pool = (("pfsp_min", "最低"), ("pfsp_mean", "平均"), ("pfsp_score", "当轮"))
-        if _has(rows, *(key for key, _ in pool)):
-            series(pfsp, "PFSP 对手池平滑胜率", pool, normalized=True)
+        pool = (("pfsp_min", "Min"), ("pfsp_mean", "Mean"), ("pfsp_weighted_score", "Weighted"),
+                ("pfsp_score", "Batch"), ("historical_ratio_eff", "Hist Ratio"))
+        if _has(rows, "pfsp_min", "pfsp_mean", "pfsp_score"):
+            series(pfsp, "PFSP Opponent Pool", pool, normalized=True)
             reference(pfsp, 0.5)
         else:
-            series(pfsp, "每轮完赛局数", (("episodes", "完赛局数"),), fmt=".0f")
-        second = series(11, "系统吞吐与峰值显存", throughput, fmt=",.0f",
-                        right=(("vram_gib", "显存 GiB"),), right_fmt=".2f")
+            series(pfsp, "Completed Episodes per Update", (("episodes", "Episodes"),), fmt=".0f")
+        second = series(11, "Throughput & Peak VRAM", throughput, fmt=",.0f",
+                        right=(("vram_gib", "VRAM GiB"),), right_fmt=".2f")
         ax[11].yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
         if second is not None:
             second.set_ylabel("GiB")
@@ -508,7 +485,7 @@ def plot_run(output):
     if not rows:
         return
     status = _status_line(cfg, rows, main_rows)
-    role_tag = "（Main 主策略）" if has_phases else ""
+    role_tag = " (Main)" if has_phases else ""
     plot_training(output, main_rows, cfg, status, role_tag)
     plot_tactics(output, main_rows, status, role_tag)
     if has_phases or any("selfplay_games" in r for r in rows):
@@ -520,41 +497,41 @@ def plot_run(output):
 
 def plot_tactics(output: Path, main_rows: list[dict], status: str, role_tag: str):
     def plot_cr(plt):
-        fig, ax = _grid_figure(plt, 3, 3, f"CR 圣水与空间诊断{role_tag}", status, cell_w=5.5, cell_h=3.6)
+        fig, ax = _grid_figure(plt, 3, 3, f"CR Elixir & Spatial Diagnostics{role_tag}", status, cell_w=5.5, cell_h=3.6)
         cards = tuple(dict.fromkeys(name for r in main_rows for name in (r.get("card_plays") or {})))
         ent_cards = tuple(dict.fromkeys(key.removeprefix("card_ent_") for r in main_rows for key in r
                                        if key.startswith("card_ent_")))
         play_rows = [r | {f"plays_{name}": count for name, count in (r.get("card_plays") or {}).items()}
                      for r in main_rows]
-        _series(ax[0], "圣水节奏：主动等待与出牌圣水", main_rows, (("active_wait", "主动等待"),),
-                normalized=True, right=(("elixir_at_play", "出牌圣水"),), right_fmt=".2f")
-        _series(ax[1], "高费与满费帧占比", main_rows,
-                (("elixir8_fraction", "≥8 费"), ("at_cap", "满费 ≥9.99")), percent=True)
+        _series(ax[0], "Elixir Tempo: Active WAIT & Play Elixir", main_rows, (("active_wait", "Active WAIT"),),
+                normalized=True, right=(("elixir_at_play", "Play Elixir"),), right_fmt=".2f")
+        _series(ax[1], "High & Capped Elixir Frame Share", main_rows,
+                (("elixir8_fraction", "≥8 Elixir"), ("at_cap", "Capped ≥9.99")), percent=True)
         ax[1].set_ylim(bottom=0.0)
-        _series(ax[2], "平均局时与平局率", main_rows, (("match_duration_s", "局时（秒）"),), fmt=".1f",
-                right=(("draw_rate", "平局率"),), right_normalized=True)
+        _series(ax[2], "Match Duration & Draw Rate", main_rows, (("match_duration_s", "Duration (s)"),), fmt=".1f",
+                right=(("draw_rate", "Draw Rate"),), right_normalized=True)
         if _has(main_rows, "match_duration_s"):
             ax[2].axhline(180, ls="--", c=REFERENCE, lw=1.0)
-        _series(ax[3], "单卡场均出牌次数（每席）", play_rows, tuple((f"plays_{name}", name) for name in cards),
+        _series(ax[3], "Card Plays per Match (per Seat)", play_rows, tuple((f"plays_{name}", name) for name in cards),
                 fmt=".2f", legend_columns=2)
         # Keep each card's color aligned with the play-count panel when it is observed.
         ordered_cards = tuple(dict.fromkeys((*cards, *ent_cards)))
-        _series(ax[4], "单卡归一化落点熵", main_rows, tuple((f"card_ent_{name}", name) for name in ordered_cards),
+        _series(ax[4], "Normalized Position Entropy by Card", main_rows, tuple((f"card_ent_{name}", name) for name in ordered_cards),
                 normalized=True, legend_columns=2)
-        _series(ax[5], "宽限后满费等待与策略惩罚", main_rows,
-                (("cap_wait_paid_rate", "超宽限 WAIT / 可选帧"),), normalized=True,
-                right=(("cap_wait_loss", "策略惩罚"),), right_fmt=".2g")
-        _series(ax[6], "各类卡占实际出牌比例", main_rows,
-                (("family_troop_share", "兵种"), ("family_building_share", "建筑"),
-                 ("family_spell_share", "法术")), normalized=True)
-        _series(ax[7], "模型视角 · 左半场出牌占比（虚线 50%）", main_rows,
-                (("play_all_left_share", "全部"), ("play_troop_left_share", "兵种"),
-                 ("play_building_left_share", "建筑"), ("play_spell_left_share", "法术")), normalized=True)
+        _series(ax[5], "Post-Grace Capped WAIT & Penalty", main_rows,
+                (("cap_wait_paid_rate", "Paid WAIT / Choice"),), normalized=True,
+                right=(("cap_wait_loss", "Cap Penalty"),), right_fmt=".2g")
+        _series(ax[6], "Card Plays by Family", main_rows,
+                (("family_troop_share", "Troop"), ("family_building_share", "Building"),
+                 ("family_spell_share", "Spell")), normalized=True)
+        _series(ax[7], "Left-Half Placement Share (Dashed 50%)", main_rows,
+                (("play_all_left_share", "All"), ("play_troop_left_share", "Troop"),
+                 ("play_building_left_share", "Building"), ("play_spell_left_share", "Spell")), normalized=True)
         ax[7].axhline(0.5, ls="--", c=REFERENCE, lw=1.0)
-        families = (("ent_pos_troop", "兵种"), ("ent_pos_building", "建筑"), ("ent_pos_spell", "法术"))
+        families = (("ent_pos_troop", "Troop"), ("ent_pos_building", "Building"), ("ent_pos_spell", "Spell"))
         if not _has(main_rows, *(key for key, _ in families)):
-            families = (("norm_entropy_pos", "总体"),)
-        _series(ax[8], "各卡类归一化落点熵对比", main_rows, families, normalized=True)
+            families = (("norm_entropy_pos", "Overall"),)
+        _series(ax[8], "Normalized Position Entropy by Family", main_rows, families, normalized=True)
         return fig
 
     figure(output / "plots" / "tactics.png", plot_cr)
@@ -572,7 +549,7 @@ def plot_league(output, rows, cfg=None, status=None):
     def plot(plt):
         from matplotlib.ticker import PercentFormatter
 
-        fig, axes = _grid_figure(plt, 3, 2, "联盟抗退化与种群博弈", status, cell_w=6.2, cell_h=3.6)
+        fig, axes = _grid_figure(plt, 3, 2, "League Anti-Regression & Population Play", status, cell_w=6.2, cell_h=3.6)
         bots, history, pfsp, admissions, entropy, kl = axes
 
         bot_i = hist_i = 0
@@ -594,28 +571,28 @@ def plot_league(output, rows, cfg=None, status=None):
                              for _, r in points])
             ax.fill_between(xs, ci[:, 0], ci[:, 1], color=color, alpha=0.14)
 
-        for ax, title in ((bots, "Main 对固定脚本得分率（含 95% 配对区间）"),
-                          (history, "Main 对历史 Main 快照得分率（防退化监控）")):
+        for ax, title in ((bots, "Main Score vs Scripted Bots (95% Paired CI)"),
+                          (history, "Main Score vs Archived Main Snapshots")):
             ax.set_title(title, loc="left", fontsize=11, fontweight="semibold", pad=6)
             ax.axhline(0.5, ls="--", c=REFERENCE, lw=1.0)
             ax.set_ylim(-0.03, 1.03)
             ax.yaxis.set_major_formatter(PercentFormatter(1.0))
-            _setup_axes(ax, "联盟轮次")
+            _setup_axes(ax, "League Update")
             if ax.lines and len(ax.lines) > 1:
                 ax.legend(loc="best", fontsize=8, ncols=2 if len(ax.lines) > 5 else 1)
             else:
-                ax.text(0.5, 0.5, "等待评测节点", transform=ax.transAxes, ha="center", color=REFERENCE)
+                ax.text(0.5, 0.5, "Awaiting evaluation", transform=ax.transAxes, ha="center", color=REFERENCE)
         if latest_hist:
             hardest = min(latest_hist, key=latest_hist.get)
-            history.text(0.98, 0.04, f"当前最难历史对手 · {hardest} · 得分 {latest_hist[hardest]:.1%}",
+            history.text(0.98, 0.04, f"Hardest Archived · {hardest} · Score {latest_hist[hardest]:.1%}",
                          ha="right", va="bottom", transform=history.transAxes, fontsize=8.5,
                          bbox=dict(facecolor=LEGEND_BG, edgecolor=BORDER, alpha=0.9))
 
-        _series(pfsp, "Main 对 PFSP 采样池实时得分率", main, (("pfsp_score", "PFSP 得分率"),),
-                normalized=True, xlabel="联盟轮次")
+        _series(pfsp, "Main Live Score vs PFSP Pool", main, (("pfsp_score", "PFSP Score"),),
+                normalized=True, xlabel="League Update")
         pfsp.axhline(0.5, ls="--", c=REFERENCE, lw=1.0)
 
-        admissions.set_title("Exploiter 准入评测得分", loc="left", fontsize=11, fontweight="semibold", pad=6)
+        admissions.set_title("Exploiter Admission Evaluation Score", loc="left", fontsize=11, fontweight="semibold", pad=6)
         for i, role in enumerate(("main-exploiter", "league-exploiter")):
             attempts = [r["admission"] for r in rows if r.get("admission", {}).get("role") == role]
             if attempts:
@@ -623,15 +600,15 @@ def plot_league(output, rows, cfg=None, status=None):
                 ys = [a["score"] for a in attempts]
                 admissions.plot(xs, ys, "o-", color=COLORS[i], lw=1.8, label=f"{role}  {ys[-1]:.1%}")
         threshold = (cfg.get("selfplay") or {}).get("admission_threshold", 0.55)
-        admissions.axhline(threshold, ls="--", c=REFERENCE, lw=1.1, label=f"准入阈值 {threshold:.0%}")
+        admissions.axhline(threshold, ls="--", c=REFERENCE, lw=1.1, label=f"Threshold {threshold:.0%}")
         admissions.set_ylim(-0.03, 1.03)
         admissions.yaxis.set_major_formatter(PercentFormatter(1.0))
-        _setup_axes(admissions, "联盟轮次")
+        _setup_axes(admissions, "League Update")
         admissions.legend(loc="best", fontsize=8)
         if len(admissions.lines) == 1:
-            admissions.text(0.5, 0.5, "等待代际准入评测", transform=admissions.transAxes, ha="center", color=REFERENCE)
+            admissions.text(0.5, 0.5, "Awaiting generational admission", transform=admissions.transAxes, ha="center", color=REFERENCE)
 
-        entropy.set_title("三角色策略熵对比（nats）", loc="left", fontsize=11, fontweight="semibold", pad=6)
+        entropy.set_title("Role Policy Entropy Comparison (nats)", loc="left", fontsize=11, fontweight="semibold", pad=6)
         ent_handles = []
         for i, (subset, label) in enumerate(((main, "Main"), (main_exp, "Main-Exploiter"),
                                               (league_exp, "League-Exploiter"))):
@@ -639,13 +616,13 @@ def plot_league(output, rows, cfg=None, status=None):
             if xy:
                 x, y = zip(*xy)
                 ent_handles.append(_trend(entropy, x, y, label, COLORS[i], ".3f"))
-        _setup_axes(entropy, "联盟轮次")
+        _setup_axes(entropy, "League Update")
         _legend(entropy, ent_handles)
         if not ent_handles:
-            entropy.text(0.5, 0.5, "等待数据", transform=entropy.transAxes, ha="center", color=REFERENCE)
+            entropy.text(0.5, 0.5, "Awaiting data", transform=entropy.transAxes, ha="center", color=REFERENCE)
 
-        _series(kl, "Main 策略散度：EMAgnet KL 与单步锚定 KL（nats）", main,
-                (("emagnet_kl", "KL(policy ∥ EMAgnet)"), ("anchor_kl", "单步 anchor_kl")), xlabel="联盟轮次")
+        _series(kl, "Main Policy Divergence: EMAgnet & Step Anchor KL (nats)", main,
+                (("emagnet_kl", "KL(policy ∥ EMAgnet)"), ("anchor_kl", "Step anchor_kl")), xlabel="League Update")
         return fig
 
     figure(output / "plots" / "league.png", plot)
@@ -657,14 +634,14 @@ def plot_population(output, result):
         labels = result.get("entrants") or [member["id"] for member in result["population"]]
         ax, composition = axes
         image = ax.imshow(result["win_rates"], vmin=0, vmax=1, cmap="coolwarm")
-        ax.set(title="配对得分率矩阵", xticks=range(len(labels)), yticks=range(len(labels)),
+        ax.set(title="Paired Score Matrix", xticks=range(len(labels)), yticks=range(len(labels)),
                xticklabels=labels, yticklabels=labels)
         ax.tick_params(axis="x", labelrotation=35)
         fig.colorbar(image, ax=ax)
         width = 0.36
         composition.bar([i - width / 2 for i in range(len(labels))], result["prd"]["weights"], width, label="PRD")
         composition.bar([i + width / 2 for i in range(len(labels))], result["nash"]["weights"], width, label="Nash")
-        composition.set(title="种群均衡混合权重", xticks=range(len(labels)), xticklabels=labels, ylim=(0, 1))
+        composition.set(title="Population Equilibrium Mixture Weights", xticks=range(len(labels)), xticklabels=labels, ylim=(0, 1))
         composition.tick_params(axis="x", labelrotation=35)
         composition.legend(frameon=False)
         return fig
@@ -687,10 +664,10 @@ def plot_autoelo(output, result):
                 if timed:
                     axes[1].plot([r["elapsed"] / 3600 for r in timed], [r["elo"] for r in timed],
                                  label=name, marker=".")
-        axes[0].set(title="跨分支 Bradley–Terry Elo（按轮次）", xlabel="更新轮次", ylabel="Elo")
+        axes[0].set(title="Cross-Arm Bradley–Terry Elo (by Update)", xlabel="Update", ylabel="Elo")
         axes[0].legend(frameon=False)
         if has_time:
-            axes[1].set(title="跨分支 Bradley–Terry Elo（按墙钟时长）", xlabel="墙钟小时", ylabel="Elo")
+            axes[1].set(title="Cross-Arm Bradley–Terry Elo (by Wall Time)", xlabel="Wall Time (h)", ylabel="Elo")
             axes[1].legend(frameon=False)
         return fig
 

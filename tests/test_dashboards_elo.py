@@ -296,9 +296,9 @@ def test_multideck_dashboard_uses_directed_reports_and_reveal_support(tmp_path, 
         def check(plt):
             fig = plot(plt)
             script, heatmap, score, cap, aux, *_ = fig.axes
-            pending = "等待有向多卡组评测"
+            pending = "Awaiting directed multideck evaluation"
             if directed:
-                assert "第 2 轮 · ScriptedBot" in heatmap.get_title(loc="left")
+                assert "Update 2 · ScriptedBot" in heatmap.get_title(loc="left")
                 assert len(heatmap.texts) == 36
                 assert heatmap.get_xticklabels()[0].get_text().endswith("58%")
                 assert heatmap.get_yticklabels()[1].get_text().endswith("8%")
@@ -352,7 +352,7 @@ def test_league_bot_chart_labels_half_draw_score(tmp_path, monkeypatch):
         fig = render(plt)
         try:
             title = fig.axes[0].get_title(loc="left")
-            assert "得分率" in title
+            assert "Score" in title
             np.testing.assert_array_equal(fig.axes[0].lines[0].get_ydata(), [.5])
         finally:
             plt.close(fig)
