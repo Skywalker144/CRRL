@@ -314,6 +314,11 @@ def observation(name, operation):
     try:
         operation()
     except Exception as error:
+        import torch
+        from .games.cr.actor import GraphCaptureError
+
+        if isinstance(error, (torch.AcceleratorError, GraphCaptureError)):
+            raise
         warnings.warn(f"{name} failed: {error}", RuntimeWarning)
 
 
