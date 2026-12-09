@@ -151,7 +151,9 @@ class Adapter:
         if dropped and self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         for model in dropped:
-            self._actors.pop(model, None)
+            actor = self._actors.pop(model, None)
+            if actor is not None:
+                actor.close(synchronize=False)
 
     def clear_actors(self, keep):
         self.drop_actors(model for model in self._actors if model not in keep)
