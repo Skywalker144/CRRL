@@ -33,7 +33,11 @@ from crrl.games.cr.catalog import CLASSIC6, CLASSIC_DECKS, Catalog, pool_names
 from crrl.games.cr.replays import visible_frame, write_replay
 from crrl.games.cr.runtime import prepare_runtime
 from crrl.provenance import read_json
-from crrl.plotting import DECK_LABELS
+
+DECK_LABELS = {
+    "hog-cycle": "2.6 野猪", "log-bait": "自闭飞桶", "xbow": "2.9 速弩",
+    "pekka-bridge": "皮卡槌", "golem-night-witch": "石头暗夜", "lava-balloon": "狗球",
+}
 
 DATA = ROOT / "data"
 REPLAY_DIR = DATA / "human" / "cr" / "replays"
