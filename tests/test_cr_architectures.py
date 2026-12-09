@@ -10,7 +10,7 @@ import torch
 from crrl.config import LEGACY_PFSP_FIELDS, Config, Environment, Network, Run, SelfPlay, Train
 from crrl.core.trainer import Trainer, verify_policy
 from crrl.evaluation import load_entrant, match
-from crrl.games.cr.actor import Actor, policy_step
+from crrl.games.cr.actor import Actor, GraphCaptureError, policy_step
 from crrl.games.cr.adapter import Adapter, compact_entities, make_model, tensors
 from crrl.games.cr.arena import ENTITY, GAME_SCALARS
 from crrl.games.cr.catalog import CLASSIC6, CLASSIC_DECKS, FIELDS
@@ -93,13 +93,106 @@ def test_cuda_graph_and_bf16():
     model = small_model(config("cuda")).to(device).eval()
     data = public()
     uniform = np.random.default_rng(9).uniform(.1, .9, (3, 2)).astype(np.float32)
-    with torch.no_grad():
+    with torch.no_grad(), closing(Actor(model, device, graphs=True, bf16=True)) as actor:
         eager = policy_step(model, tensors(data, device), torch.from_numpy(uniform).to(device))
-        actor = Actor(model, device, graphs=True, bf16=True)
         for _ in range(2):
             graph = actor(data, uniform, padded_rows=8)
             for actual, expected in zip(graph, eager, strict=True):
                 torch.testing.assert_close(actual, expected, atol=.02, rtol=.02)
+
+
+@pytest.mark.gpu
+def test_cuda_graph_actor_survives_stream_pool_wraparound_and_empty_cache():
+    import gc
+
+    cfg = replace(config("cuda"), train=replace(config("cuda").train, bf16=True, cuda_graph=True))
+    adapter = Adapter(cfg, "cuda")
+    persistent = small_model(cfg).to(adapter.device).eval()
+    data8 = public()
+    data16 = {**public(), "events": np.zeros((3, 2, 16, 7), np.int16)}
+    seats = np.array([0, 1, 2], dtype=np.int64)
+    uniforms = torch.tensor([[.25, .40], [.60, .30], [.85, .75]], dtype=torch.float32)
+    gen = torch.Generator(device="cpu")
+    pooled_streams = {torch.cuda.Stream(device=adapter.device).cuda_stream for _ in range(64)}
+    try:
+        with torch.no_grad():
+            baselines = {}
+            for tag, obs in (("b8", data8), ("b16", data16)):
+                gen.manual_seed(101)
+                out = adapter.act(persistent, obs, gen, uniforms=uniforms, seats=seats)
+                baselines[tag] = (out.actions.clone(), out.logp.clone(), out.value.clone())
+            persistent_stream = adapter._actors[persistent].stream.cuda_stream
+            assert persistent_stream not in pooled_streams
+            # Force subsequent default-pool allocations onto a separate caching-allocator segment.
+            spacer = torch.empty((128, 1024, 1024), dtype=torch.uint8, device=adapter.device)
+
+        for step in range(40):
+            with torch.inference_mode():
+                temp = small_model(cfg).to(adapter.device).eval()
+                gen.manual_seed(200 + step)
+                adapter.act(temp, data8 if step % 2 == 0 else data16, gen, uniforms=uniforms, graph_rows=8)
+                temp_stream = adapter._actors[temp].stream.cuda_stream
+                assert temp_stream != persistent_stream
+                assert temp_stream not in pooled_streams
+            adapter.drop_actors([temp])
+            del temp
+            gc.collect()
+            if spacer is not None:
+                del spacer
+                spacer = None
+            torch.cuda.empty_cache()
+
+        concurrent = [small_model(cfg).to(adapter.device).eval() for _ in range(35)]
+        try:
+            with torch.no_grad():
+                for idx, model in enumerate(concurrent):
+                    gen.manual_seed(500 + idx)
+                    adapter.act(model, data8, gen, uniforms=uniforms, graph_rows=8)
+                live_streams = [adapter._actors[m].stream.cuda_stream for m in [persistent, *concurrent]]
+                assert len(set(live_streams)) == len(live_streams)
+                assert pooled_streams.isdisjoint(live_streams)
+        finally:
+            adapter.drop_actors(concurrent)
+            concurrent.clear()
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        with torch.no_grad():
+            for tag, obs in (("b8", data8), ("b16", data16), ("b8", data8), ("b16", data16)):
+                gen.manual_seed(101)
+                replayed = adapter.act(persistent, obs, gen, uniforms=uniforms, seats=seats)
+                torch.cuda.synchronize(adapter.device)
+                exp_actions, exp_logp, exp_value = baselines[tag]
+                assert torch.equal(replayed.actions, exp_actions)
+                torch.testing.assert_close(replayed.logp, exp_logp, atol=0, rtol=0)
+                torch.testing.assert_close(replayed.value, exp_value, atol=0, rtol=0)
+
+        # Verify capture failure on a second bucket invalidates the entire Actor graph group
+        # and restores the caller's current_stream.
+        failing_model = small_model(cfg).to(adapter.device).eval()
+        with torch.no_grad(), closing(Actor(failing_model, adapter.device, bf16=True)) as failing_actor:
+            u_np = uniforms.numpy()
+            failing_actor(data8, u_np, padded_rows=8)
+            calls = 0
+
+            def boom(_module, _inputs, _output):
+                nonlocal calls
+                calls += 1
+                if calls == 3:
+                    raise RuntimeError("injected capture body failure")
+
+            caller_stream = torch.cuda.current_stream(adapter.device)
+            hook = failing_model.value.register_forward_hook(boom)
+            try:
+                with pytest.raises(GraphCaptureError, match="injected capture body failure"):
+                    failing_actor(data16, u_np, padded_rows=8)
+            finally:
+                hook.remove()
+            assert torch.cuda.current_stream(adapter.device) == caller_stream
+            with pytest.raises(GraphCaptureError, match="invalidated"):
+                failing_actor(data8, u_np, padded_rows=8)
+    finally:
+        adapter.clear_actors(set())
 
 
 @pytest.mark.gpu
@@ -119,8 +212,8 @@ def test_graph_selected_logs_match_learner_contract(bf16):
         generator = torch.Generator(device=adapter.device).manual_seed(18)
         for head in (model.slot_command, model.command, model.board_slot, model.value):
             head.weight.normal_(std=.03, generator=generator)
-        actor = Actor(model, adapter.device, bf16=bf16)
-        actions, logs, values, _ = actor(data, uniforms)
+        with closing(Actor(model, adapter.device, bf16=bf16)) as actor:
+            actions, logs, values, _ = actor(data, uniforms)
         assert actions[2].tolist() == [0, 0] and logs[2].tolist() == [0, 0]
         obs = tensors(data, adapter.device)
         full = adapter.forward(model, obs, with_command_features=True)
