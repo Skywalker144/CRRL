@@ -405,9 +405,13 @@ def plot_training(output, rows, cfg, status, role_tag):
             ax[panel].axhline(value, ls="--", c=REFERENCE, lw=1.0)
 
         series(0, "Total & Policy Loss", (("loss", "Total Loss"),), right=(("policy_loss", "Policy Loss"),))
-        values = [r | {"actor_bce": r.get("actor_value_bce", r.get("value_bce"))} for r in rows]
-        keys = (("actor_bce", "Actor BCE"),)
-        _series(ax[1], "Value Prediction BCE", values, keys)
+        if _has(rows, "critic_win_bce", "critic_margin_ce", "critic_shape_ce", "aux_distill_loss"):
+            series(1, "Privileged Critic & Value Losses",
+                   (("critic_win_bce", "Critic Win BCE"), ("aux_distill_loss", "Distill BCE")),
+                   right=(("critic_margin_ce", "Margin CE"), ("critic_shape_ce", "Shape CE")))
+        else:
+            values = [r | {"actor_bce": r.get("actor_value_bce", r.get("value_bce"))} for r in rows]
+            _series(ax[1], "Value Prediction BCE", values, (("actor_bce", "Actor BCE"),))
 
         if _has(rows, "aux_cycle_acc", "aux_hand_acc", "aux_cycle_acc_rev8",
                 "aux_hand_acc_rev4", "aux_elixir_mae"):
