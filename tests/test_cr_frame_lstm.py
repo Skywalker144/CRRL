@@ -41,13 +41,16 @@ def test_frame_config_and_four_arm_plan(tmp_path):
     baseline, recurrent = next(x for x in arms if x.network.arch == "battlenet_v4"), next(
         x for x in arms if x.network.memory_mode == "frame_lstm")
     assert baseline.environment == recurrent.environment
-    assert recurrent.train.minibatch // recurrent.train.recurrent_chunk_len == 32
+    assert recurrent.train.minibatch == baseline.train.minibatch
+    assert recurrent.train.minibatch % recurrent.train.recurrent_chunk_len == 0
     assert Config.from_dict(recurrent.serializable()) == recurrent
     for cfg in (x for x in arms if x is not baseline and x is not recurrent):
         a, b = cfg.serializable(), recurrent.serializable()
         net = b["network"]
         del net["frame_hidden"]
         net["memory_mode"] = a["network"]["memory_mode"]
+        assert a["network"]["enemy_elixir_input"] == (cfg.network.memory_mode == "stateless")
+        net["enemy_elixir_input"] = a["network"]["enemy_elixir_input"]
         del b["train"]["recurrent_chunk_len"], b["train"]["recurrent_burn_in"]
         assert a == b
     bad = replace(recurrent, selfplay=replace(recurrent.selfplay, magnet_ema_interval="step"))
