@@ -30,6 +30,24 @@ def normalize(advantage: np.ndarray, active: np.ndarray, floor: float = 1e-5) ->
     return (advantage - selected.mean()) / max(float(selected.std()), floor)
 
 
+def policy_estimates(values, rewards, done, choices, *, policy_lam, target_lam, gamma, floor, correction=None):
+    if correction is not None:
+        # An additive baseline applied after the rho correction would be
+        # sampled under the behavior distribution.
+        return vtrace_returns(values, rewards, done, lam=target_lam, gamma=gamma, **correction)
+    targets = lambda_returns(values, rewards, done, target_lam, gamma=gamma)
+    advantage = (targets - values[:-1] if target_lam is policy_lam
+                 else gae(values, rewards, done, policy_lam, gamma=gamma))
+    return targets, normalize(advantage, choices, floor) if choices.any() else np.zeros_like(advantage)
+
+
+def command_importance(log_pi, log_mu):
+    """Ratio for the actions marginalized out of Q(s, own command)."""
+    log_ratio = np.asarray(log_pi, dtype=np.float64) - log_mu
+    other = np.arange(log_ratio.shape[-2]) ^ 1
+    return np.exp(log_ratio[..., 1:].sum(-1) + log_ratio.sum(-1)[..., other])
+
+
 def vtrace_returns(values, rewards, done, log_pi, log_mu, lam=1.0, *,
                    gamma=1.0, rho_bar=1.0, c_bar=1.0):
     """Time-major V-trace(λ) targets and ρ-weighted policy advantages.
