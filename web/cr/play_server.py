@@ -27,7 +27,8 @@ from crrl import ROOT
 from crrl.config import Config
 from crrl.core.trainer import CHECKPOINT_VERSION, POLICY_KINDS
 from crrl.games.cr.actor import sample_cdf
-from crrl.games.cr.adapter import arena_identity, make_model, model_inputs, tensors
+from crrl.games.cr.adapter import (arena_identity, initial_frame_state, make_model, model_inputs, observation_contract,
+                                   observation_version, tensors)
 from crrl.games.cr.arena import Arena
 from crrl.games.cr.catalog import CLASSIC6, CLASSIC_DECKS, Catalog, pool_names
 from crrl.games.cr.replays import visible_frame, write_replay
@@ -237,11 +238,14 @@ def runs_opponents(root):
 
 
 @torch.inference_mode()
-def model_decision(net, obs, device, rng, sampling):
+def model_decision(net, obs, device, rng, sampling, *, frame_state=None):
     batch = tensors(obs, device)
     bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16, cache_enabled=False):
-        cmd, pos, v_win, mask = net(batch)
+        if frame_state is None:
+            cmd, pos, v_win, mask = net(batch)
+        else:
+            (cmd, pos, v_win, mask), frame_state = net(batch, frame_state=frame_state)
     u = torch.from_numpy(rng.random((1, 2), dtype=np.float32)).to(device)
     if sampling == "normal":
         action = sample_cdf(cmd, pos, u)
@@ -263,8 +267,12 @@ def model_decision(net, obs, device, rng, sampling):
             tiles = torch.where(legal[..., None], tiles / 0.6, 0.0).log_softmax(dim=-1)
             action = sample_cdf(torch.cat((wait, play), dim=-1), tiles, u)
             action = torch.where(can_play[:, 0], action, 0)
-    chosen, win = torch.stack((action.float(), v_win.sigmoid()), dim=1).tolist()[0]
-    return int(chosen), win
+    if v_win is None:
+        out = int(action.item()), None
+    else:
+        chosen, win = torch.stack((action.float(), v_win.sigmoid()), dim=1).tolist()[0]
+        out = int(chosen), win
+    return out if frame_state is None else (*out, frame_state)
 
 
 class Match:
@@ -318,18 +326,19 @@ class Match:
             raise ValueError("Expected a CRRL policy checkpoint")
         config = Config.from_dict(checkpoint["config"])
         if checkpoint["signature"] != config.signature():
-            raise ValueError("Play requires a valid CR M1 checkpoint")
+            raise ValueError("Checkpoint policy signature differs from its configuration")
         arena = self.arena
         names = tuple(checkpoint["identity"]["pool_names"])
         if names != arena.catalog.names:
             arena = Arena(1, threads=1, fast_headers=True, catalog=Catalog(names=names))
         try:
-            identity = arena_identity(arena, config.environment.deck, config.environment.pool)
+            version = observation_version(config)
+            identity = arena_identity(arena, config.environment.deck, config.environment.pool, version)
             stored = checkpoint["identity"]
             if (any(stored.get(key) != value for key, value in identity.items() if key != "deal_version")
                     or checkpoint["model_identity"] != identity["model"]):
                 raise ValueError("Runtime observation schema or card pool differs from the checkpoint")
-            net = make_model(config, *model_inputs(arena))
+            net = make_model(config, *model_inputs(arena, version))
             net.load_state_dict(checkpoint["model"])
             net.to(self.device).eval().requires_grad_(False)
             return arena, None, net, int(checkpoint["update"])
@@ -394,6 +403,7 @@ class Match:
             self.arena = arena
             self._card_meta = build_card_meta(arena)
         self.bot, self.net, self.update = bot, net, update
+        self.frame_state = initial_frame_state(net, 1, self.device)
         self.human, self.ai = human, 1 - human
         self.classic = classic
         self.deck_choices = choices
@@ -481,6 +491,8 @@ class Match:
         return self.world(seat, sx, sy)
 
     def step(self):
+        if self.paused or self.ended:
+            return
         start = perf_counter()
         arena, tick = self.arena, self.frame[0]
         masks = arena.v.masks[0]
@@ -495,14 +507,16 @@ class Match:
             self.notice_id += 1
             self.action_notice = dict(id=self.notice_id, message=f"{item['card']} 排队落点已失效")
         actions[self.human] = human_action
+        frame_state = self.frame_state
         if self.bot is not None:
             actions[self.ai] = int(self.bot(arena.raw[self.ai], masks[self.ai], self.rng))
         else:
             before = perf_counter()
-            obs = {key: value[self.ai:self.ai + 1] for key, value in arena.observe().items()}
+            obs = {key: value[self.ai:self.ai + 1]
+                   for key, value in arena.observe(*observation_contract(self.net)).items()}
             try:
-                actions[self.ai], self.win = model_decision(
-                    self.net, obs, self.device, self.rng, self.sampling,
+                decision = model_decision(
+                    self.net, obs, self.device, self.rng, self.sampling, frame_state=frame_state,
                 )
             except torch.cuda.OutOfMemoryError:
                 if self.device.type != "cuda":
@@ -510,12 +524,16 @@ class Match:
                 LOG.warning("CUDA inference ran out of memory; using CPU inference")
                 self.device = torch.device("cpu")
                 self.net.to(self.device)
+                if frame_state is not None:
+                    frame_state = frame_state.to(self.device)
                 torch.cuda.empty_cache()
-                actions[self.ai], self.win = model_decision(
-                    self.net, obs, self.device, self.rng, self.sampling,
+                decision = model_decision(
+                    self.net, obs, self.device, self.rng, self.sampling, frame_state=frame_state,
                 )
+            actions[self.ai], self.win, *memory = decision
+            frame_state = memory[0] if memory else None
             self.inference_ms = round((perf_counter() - before) * 1000, 2)
-            if tick % 20 == 0:
+            if self.win is not None and tick % 20 == 0:
                 self.win_history.append([tick, self.win])
 
         if not all(masks[seat, action] for seat, action in enumerate(actions)):
@@ -530,11 +548,13 @@ class Match:
                 played.append(dict(tick=tick, seat=seat, card=card_name, x=x, y=y))
         recorded = [tick, entities, [q[:4] + [a] + q[5:] for q, a in zip(seats, actions)]]
         arena.advance(actions)
+        self.frame_state = frame_state
         self.trace.append(recorded)
         self.plays.extend(played)
         self.frame = visible_frame(arena, 0, (0, 0))
         self.ended = bool(arena.boundary()[0])
         if self.ended:
+            self.frame_state = initial_frame_state(self.net, 1, self.device)
             self.queue.clear()
             if arena.failed[0]:
                 self.result = "error"
