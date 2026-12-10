@@ -125,9 +125,10 @@ def test_match_keeps_sampling_on_physical_seats_and_reuses_reverse_cache(tmp_pat
         draws.extend(zip(obs["seat"].tolist(), uniforms[:, 0].tolist()))
         return PolicyOutput((uniforms[:, :1] < skill).long(), None, None)
 
+    runtime = {"implementation": "current", "packer": {"backend": "native"}}
     adapter = SimpleNamespace(device=torch.device("cpu"), head_names=("cmd",), max_steps=1,
                               config=SimpleNamespace(environment=SimpleNamespace(deck="xbow")),
-                              evaluation_identity=lambda: {"runtime": 1}, act=act,
+                              evaluation_identity=lambda: runtime, act=act,
                               session=lambda *args, **kwargs: Session(), drop_actors=lambda models: None)
     monkeypatch.setattr(evaluation, "opening_plan", lambda *args: OpeningPlan((37,), (((), ()),)))
     monkeypatch.setattr(evaluation, "load_entrant", lambda _, entrant: entrant["skill"])
@@ -137,8 +138,8 @@ def test_match_keeps_sampling_on_physical_seats_and_reuses_reverse_cache(tmp_pat
     original.write_bytes(left.read_bytes())
     cache = tmp_path / "cache"
     old_key = dict(entrants=sorted(hashlib.sha256(p.read_bytes()).hexdigest() for p in (left, right)),
-                   runtime={"runtime": 1}, pairs=1, seed=8, temperature=1.0,
-                   opening=vars(evaluation.opening_plan()), version=5)
+                   runtime=runtime, pairs=1, seed=8, temperature=1.0,
+                   opening=vars(evaluation.opening_plan()), version=7)
     old_file = cache / (hashlib.sha256(json.dumps(old_key, sort_keys=True).encode()).hexdigest() + ".json")
     write_json(old_file, MatchResult(0, 2, 0).as_dict())
     digest = evaluation.digest_stream
@@ -159,6 +160,12 @@ def test_match_keeps_sampling_on_physical_seats_and_reuses_reverse_cache(tmp_pat
     assert len(draws) == 4 and len(list(cache.glob("*.json"))) == 2
     assert evaluation.match(adapter, left, right, pairs=1, seed=8, cache=cache) == MatchResult(0, 2, 0)
     assert len(draws) == 8 and len(list(cache.glob("*.json"))) == 3
+    runtime["packer"] = {"backend": "numpy"}
+    assert evaluation.match(adapter, right, original, pairs=1, seed=8, cache=cache) == result.reversed()
+    assert len(draws) == 12 and len(list(cache.glob("*.json"))) == 4
+    runtime["implementation"] = "new encoder"
+    assert evaluation.match(adapter, right, original, pairs=1, seed=8, cache=cache) == result.reversed()
+    assert len(draws) == 16 and len(list(cache.glob("*.json"))) == 5
 
 
 def test_classic6_matchups_follow_the_first_entrant_across_legs(monkeypatch):
@@ -388,7 +395,8 @@ def test_cr_monitoring_legal_entropy_schedule_and_play_counts():
     scalars = np.array([[0.0, 0.8, 0.2], [0.0, 1.0, 0.0]], np.float32)
     pub = dict(own_deck=cards, hand_to_deck=np.tile(np.arange(4), (2, 1)), scalars=scalars, mask=np.ones((2, 4), bool))
     rollout = SimpleNamespace(active=np.ones((1, 2), bool), done=np.ones((1, 2), bool),
-                              actions=np.array([[[1, 0], [2, 0]]]), frames=[Observation(pub, {})])
+                              actions=np.array([[[1, 0], [2, 0]]]),
+                              frames=[Observation(pub, {}, at_cap=np.array([False, True]))])
     stats = adapter.rollout_metrics(rollout)
     assert stats["match_duration_s"] == 0.25
     assert stats["elixir_at_play"] == pytest.approx(8.0)
