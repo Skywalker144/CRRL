@@ -54,7 +54,7 @@ def saved_state(output: Path, config: Config):
     path = output / name
     if not path.exists():
         return None
-    if _training_config(read_json(output / "config.json")) != _training_config(config.serializable()):
+    if _training_config(read_json(output / "config.json")) != config.training_config():
         raise ValueError(f"Effective configuration differs from the run at {output}")
     return read_json(path)
 
@@ -91,7 +91,7 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
                 and Config.from_dict(read_json(config_file)) != config):
             write_json(config_file, config.serializable())
         if state is None and config_file.is_file():
-            if not resume or _training_config(read_json(config_file)) != _training_config(config.serializable()):
+            if not resume or _training_config(read_json(config_file)) != config.training_config():
                 raise ValueError(f"Existing run initialization at {output} requires --resume with the same configuration")
             if Config.from_dict(read_json(config_file)) != config:
                 write_json(config_file, config.serializable())
