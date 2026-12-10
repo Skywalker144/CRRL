@@ -497,7 +497,7 @@ function showPlays(element, events) {
 function drawAnalysis(ai) {
   if (!ai) return;
   $('prediction').textContent = ai.win_probability == null ? '—' : (ai.win_probability * 100).toFixed(1) + '%';
-  $('estimate').textContent = `AI 估计我方圣水 ${ai.estimated_human_elixir.toFixed(1)}` +
+  $('estimate').textContent = `模拟器公开圣水估计（我方） ${ai.estimated_human_elixir.toFixed(1)}` +
     (ai.inference_ms == null ? ' · 脚本对手' : ` · 推理 ${ai.inference_ms.toFixed(1)} ms`);
   showPlays($('all-plays'), ai.plays);
   const chart = $('curve'), c = chart.getContext('2d'), w = chart.width, h = chart.height, pad = 7;
