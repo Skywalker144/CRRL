@@ -1,12 +1,14 @@
 """M1 privileged supervision, computed outside the policy observations."""
 
+from collections import deque
+
 import numpy as np
 import torch
 from torch.nn import functional as F
 from ..base import MetricRatio, to_device
 
 from .arena import _packing
-from .battle import AUX_HORIZONS
+from .battle import AUX_HORIZONS, MAX_ENTITY_TOKENS
 
 # Balance the reduced losses before applying the profile's auxiliary_weight.
 LEAGUE_AUX_WEIGHTS = {
@@ -134,6 +136,121 @@ class LeagueTargets:
         )
 
 
+class V5Targets(LeagueTargets):
+    def __init__(self, arena):
+        super().__init__(arena)
+        self.terminal = np.zeros((arena.b, 7), np.float32)
+        names = ("entity.visible", "entity.id", "entity.battle_id", "entity.count.true",
+                 "entity.x", "entity.y", "entity.row", "entity.side", "entity.kind")
+        self.entity_fields = arena.registry.view(arena.v.fields, names)
+        self.future_pending = deque()
+        self.track_targets = []
+        self.track_masks = []
+
+    @staticmethod
+    def lanes_snapshot(arena):
+        hp = arena.tower_hp().astype(np.float32)
+        hp[arena.flips] = hp[arena.flips][:, [0, 2, 1, 3, 5, 4]]
+        return np.column_stack((hp, arena.get("crowns") - arena.get("crowns_enemy"))).astype(np.float32)
+
+    def record_terminal(self, arena, done):
+        seats = done.repeat(2)
+        self.terminal[seats] = self.lanes_snapshot(arena)[seats]
+
+    def record(self, arena, source_rows):
+        super().record(arena)
+        self.lanes[-1] = self.lanes_snapshot(arena)
+        self.record_entities(arena, source_rows[:, :MAX_ENTITY_TOKENS])
+
+    def record_entities(self, arena, selected):
+        fields, true = self.entity_fields, arena.training_entities
+        b, cap = arena.b, fields["entity.battle_id"].shape[1]
+        live = ~arena.completed.repeat(2)
+        visible = fields["entity.visible"].reshape(b, cap).astype(bool)
+        order = np.argsort(~visible, axis=1, kind="stable")
+        seat, game = arena.rows[:, None], arena.rows[:, None] // 2
+        slots = order[seat, selected.clip(min=0)]
+        identity = fields["entity.battle_id"][game, slots]
+        seat_id = fields["entity.id"].reshape(b, cap)[seat, slots]
+        valid = (selected >= 0) & (seat_id >= 0) & live[:, None]
+        count = arena.get("entity_count")
+        if np.any(count[live] > visible.sum(1)[live]):
+            raise ValueError("CR visible entity registry is shorter than the public observation")
+        raw = arena.raw[:, arena.s.header_ints:].reshape(b, arena.s.max_entities, arena.s.entity_ints)
+        # Check selected rows on the schema boundary, including after native truncation.
+        for key in ("row", "x", "y", "kind", "side"):
+            a = raw[seat, selected.clip(min=0), arena.s.entity[key]]
+            v = fields["entity." + key].reshape(b, cap)[seat, slots]
+            if np.any(valid & (a != v)):
+                raise ValueError(f"CR entity row mapping differs on {key}")
+        current_x = fields["entity.x"].reshape(b, cap)[seat, slots]
+        current_y = fields["entity.y"].reshape(b, cap)[seat, slots]
+        self.future_pending.append((identity.copy(), current_x, current_y, valid))
+
+        horizon = AUX_HORIZONS[0]
+        if len(self.future_pending) <= horizon:
+            return
+        old, x0, y0, valid = self.future_pending.popleft()
+        present = true["entity.present"].astype(bool)
+        games, rows = np.nonzero(present)
+        battle = fields["entity.battle_id"]
+        true_ids = (games.astype(np.int64) << 32) | battle[games, rows].astype(np.uint32)
+        query = (game.astype(np.int64) << 32) | old.astype(np.uint32)
+        order = true_ids.argsort()
+        ordered = true_ids[order]
+        if len(ordered):
+            pos = np.searchsorted(ordered, query).clip(max=len(ordered) - 1)
+            matched = ordered[pos] == query
+            future_row = rows[order[pos]]
+        else:
+            matched = np.zeros_like(valid)
+            future_row = np.zeros_like(old)
+
+        def read(key):
+            return true["entity." + key + ".true"][game, future_row]
+
+        maximum = read("max_hp")
+        hp = read("hp")
+        living = matched & ((maximum <= 0) | ((read("flags") & arena.s.flags["alive"]) != 0))
+        complete = present.sum(1) == fields["entity.count.true"].reshape(-1)
+        complete &= present.sum(1) < cap
+        support = valid & live[:, None] & (matched | complete[game])
+        alive = support & living
+        hp_support = alive & (maximum > 0) & (hp >= 0)
+        # Convert both snapshots into the observation seat before taking a displacement.
+        x1 = np.where(seat % 2 == 0, 18000 - read("x"), read("x"))
+        y1 = np.where(seat % 2 == 1, 32000 - read("y"), read("y"))
+        dx = (x1 - x0) * np.where(arena.flips[:, None], -1, 1) / 18000
+        dy = (y1 - y0) / 32000
+        labels = np.stack((living, hp / maximum.clip(min=1), dx, dy), -1)
+        mask = np.stack((support, hp_support, alive, alive), -1)
+        self.track_targets.append(np.where(mask, labels, 0).astype(np.float16))
+        self.track_masks.append(mask)
+
+    def targets(self, live):
+        result = super().targets(live)
+        time, seats = live.shape
+        end = live.sum(0)
+        current = np.stack(self.lanes)
+        sequence = np.concatenate((current, self.terminal[None]), axis=0)
+        t = np.arange(time)[:, None]
+        future = []
+        for horizon in AUX_HORIZONS:
+            idx = np.minimum(t + horizon, end)
+            idx = np.where(idx == end, time, idx)
+            future.append(sequence[idx, np.arange(seats)] - current)
+        shape = (time, seats, MAX_ENTITY_TOKENS, 4)
+        tracked = np.zeros(shape, np.float16)
+        valid = np.zeros(shape, bool)
+        count = len(self.track_targets)
+        if count:
+            tracked[:count] = self.track_targets
+            valid[:count] = self.track_masks
+        return dict(result, aux_future_lanes=np.stack(future, axis=2),
+                    aux_future_lanes_valid=np.broadcast_to(live[..., None], (time, seats, len(AUX_HORIZONS))),
+                    aux_future_entity=tracked, aux_future_entity_valid=valid)
+
+
 
 def card_auxiliary(logits, columns, classes, revealed, candidate_ids, active, *, metrics=None):
     """Learn marginal membership and condition cycle labels on actual deck members."""
@@ -233,3 +350,63 @@ def auxiliary(prediction, targets, index, mask, device, candidate_ids, active_ca
             + weights["enemy_cycle"] * mean(cycle_error, cycle_class >= 0)
             + weights["future_lanes"] * mean(tower_error, get("future_lanes_valid"))
             + weights["future_spatial"] * mean(spatial_error, get("future_spatial_valid")))
+
+
+def v5_auxiliary(prediction, targets, index, device, candidate_ids, active_cards, *, metrics):
+    def get(key):
+        return to_device(targets[key][index], device)
+
+    def reduce(name, error, valid=None):
+        if valid is None:
+            total = error.sum()
+            support = torch.full((), error.numel(), device=error.device)
+        else:
+            valid = valid.expand_as(error)
+            total = error.masked_fill(~valid, 0).sum()
+            support = valid.sum()
+        metrics[name] = MetricRatio(total.detach(), support)
+        return total / support.clamp_min(1)
+
+    resources, cards, cycle, towers, spatial, value, entity = prediction.aux
+    expected = get("aux_resource_diff")
+    resource_error = F.smooth_l1_loss(resources, expected[:, -resources.shape[-1]:], beta=.1, reduction="none")
+    resource_valid = get("aux_resource_future_valid")
+    resource_loss = reduce("aux_resource_loss", resource_error,
+                           F.pad(resource_valid[:, None], (resources.shape[-1] - 1, 0), value=True))
+    if resources.shape[-1] == 3:
+        reduce("aux_elixir_mae", (resources[:, 0] - expected[:, 0]).abs() * 10)
+
+    revealed = get("aux_enemy_revealed").long()
+    # The revealed-token axis follows sorted public IDs, while the raw header need not.
+    revealed = revealed.masked_fill(revealed == 0, torch.iinfo(revealed.dtype).max).sort(-1).values
+    match = revealed[..., None] == candidate_ids
+    merged = (cycle.transpose(1, 2) @ match.to(cycle.dtype)).transpose(1, 2)
+    cycles = torch.where(match.any(1)[..., None], merged, cards[..., 1:])
+    card_logits = torch.cat((cards[..., :1], cycles), -1)
+    columns = to_device(targets["enemy_deck_columns"][index[1]], device).long()
+    classes = get("aux_enemy_cycle").long()
+    deck_loss, cycle_error = card_auxiliary(card_logits, columns, classes, revealed, candidate_ids,
+                                           active_cards, metrics=metrics)
+    cycle_loss = reduce("aux_cycle_loss", cycle_error, classes >= 0)
+    tower_error = F.smooth_l1_loss(towers, get("aux_future_lanes"), beta=.1, reduction="none")
+    tower_loss = reduce("aux_tower_loss", tower_error, get("aux_future_lanes_valid")[..., None])
+
+    bits = torch.arange(8, device=device)
+    heat = ((get("aux_future_spatial")[..., None] >> bits) & 1).flatten(-2).float()
+    spatial_error = F.binary_cross_entropy_with_logits(spatial, heat, pos_weight=spatial.new_tensor(8.),
+                                                       reduction="none").mean((1, 2))
+    spatial_loss = reduce("aux_spatial_loss", spatial_error, get("aux_future_spatial_valid"))
+    distill = reduce("aux_distill_loss",
+                     F.binary_cross_entropy_with_logits(value, get("aux_privileged_win"), reduction="none"))
+    entity_targets = get("aux_future_entity").float()
+    entity_valid = get("aux_future_entity_valid")
+    life = F.binary_cross_entropy_with_logits(entity[..., 0], entity_targets[..., 0], reduction="none")
+    health = F.smooth_l1_loss(entity[..., 1].sigmoid(), entity_targets[..., 1], beta=.1, reduction="none")
+    displacement = F.smooth_l1_loss(entity[..., 2:].tanh(), entity_targets[..., 2:], beta=.1, reduction="none")
+    entity_loss = (reduce("aux_entity_alive_loss", life, entity_valid[..., 0])
+                   + reduce("aux_entity_hp_loss", health, entity_valid[..., 1])
+                   + reduce("aux_entity_move_loss", displacement, entity_valid[..., 2:]))
+    w = LEAGUE_AUX_WEIGHTS
+    return (w["resource_diff"] * resource_loss + w["enemy_deck"] * deck_loss + w["enemy_cycle"] * cycle_loss
+            + w["future_lanes"] * tower_loss + w["future_spatial"] * spatial_loss
+            + .025 * distill + .025 * entity_loss)
