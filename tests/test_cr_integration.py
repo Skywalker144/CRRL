@@ -53,7 +53,7 @@ def test_classic6_rollout_metrics_use_learning_seats_and_raw_scores():
         scalars = public["scalars"].copy()
         scalars[:, 1] = 1
         scalars[:, 2] = np.where(at_cap, 0, 0.25)
-        frames.append(Observation(public | {"scalars": scalars}, {}))
+        frames.append(Observation(public | {"scalars": scalars}, {}, at_cap=np.array(at_cap, dtype=bool)))
     rollout = RolloutBatch(frames, np.zeros((3, 6, 2), dtype=int), np.zeros((3, 6, 2)), np.zeros((4, 6)),
                            np.zeros((3, 6)), np.full((3, 6), 0.1), done, active, {},
                            scores=np.array([1, 0, 0.5, 0.5, 0, 0]))
