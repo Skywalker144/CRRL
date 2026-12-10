@@ -309,6 +309,26 @@ def test_native_cap_wait_resets_on_play_and_episode_boundary():
         assert not session.done.any() and not session.cap_duration.any()
 
 
+@pytest.mark.native_cr
+def test_cap_diagnostics_and_wait_cost_use_the_same_integer_threshold():
+    from crrl.games.cr.adapter import Adapter
+
+    base, _ = load_profile("configs/checks/cr_smoke")
+    cfg = replace(base, train=replace(base.train, cap_wait_cost_per_second=.0004, cap_wait_grace_seconds=0))
+    with closing(Adapter(cfg, "cpu").session(1, 731, training=True)) as session:
+        actions = np.zeros((2, 2), dtype=np.int64)
+        arena = session.arena
+        for _ in range(32):
+            session.step(actions)
+        assert arena.v.masks[0, :, 1:2305].any(axis=-1).all()
+        arena.raw[:, arena.s.header["elixir"][0]] = [99890, 99900]
+        arena.raw[:, arena.s.header["elixir_reserved"][0]] = 0
+        obs = session.observe(training=True, defer_targets=True)
+        assert obs.public["scalars"][0, 1] == obs.public["scalars"][1, 1]
+        np.testing.assert_array_equal(obs.at_cap, [False, True])
+        np.testing.assert_array_equal(session.step(actions).cap_wait_exposure, [0, .25])
+
+
 def test_training_metrics_use_selection_and_exact_support():
     from crrl.core.trainer import reduce_minibatch_metrics
 
