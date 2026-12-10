@@ -23,6 +23,7 @@ def to_device(array, device):
 class Observation:
     public: ArrayFields
     private: ArrayFields
+    privileged: ArrayFields | None = None
 
 
 class RolloutFrames(tuple):
@@ -58,14 +59,27 @@ class RolloutFrames(tuple):
             self.padded_columns[cache_key] = values, widths
         return self.padded_columns[cache_key]
 
+    @cached_property
+    def value_columns(self):
+        return {key: np.stack([frame.privileged[key] for frame in self])
+                for key in self[0].privileged}
 
-def frame_rows(frames, times, seats, device, *, padded=None, prepare_field=None):
+    def value_rows(self, index, device):
+        public = self.columns[0]
+        return ({key: to_device(column[index], device) for key, column in self.value_columns.items()},
+                {key: to_device(public[key][index], device) for key in ("ent", "timers", "scalars")})
+
+
+def frame_rows(frames, times, seats, device, *, padded=None, prepare_field=None, entity_width=None):
     """Gather in minibatch order and pad ragged fields to the selected frames' maximum."""
     if not isinstance(frames, RolloutFrames):
         frames = RolloutFrames(frames)
     def gather(key, column):
         if isinstance(column, np.ndarray):
-            array = column[times, seats]
+            if entity_width is not None and key in ("ent", "timers"):
+                array = column[times, seats, :entity_width]
+            else:
+                array = column[times, seats]
             if prepare_field is not None and key == prepare_field[0]:
                 array = prepare_field[1](array)
             return to_device(array, device)
@@ -86,18 +100,20 @@ def frame_rows(frames, times, seats, device, *, padded=None, prepare_field=None)
 class PolicyOutput:
     actions: Tensor
     logp: Tensor
-    value: Tensor
+    value: Tensor | None
     shape: Tensor | None = None
     behavior_logp: Tensor | None = None
+    frame_state: Tensor | None = None
 
 
 @dataclass
 class Prediction:
     policy: ActionTree
-    value: Tensor
+    value: Tensor | None
     aux: tuple[Tensor, ...] = ()
     shape: Tensor | None = None
     command_features: Tensor | None = None
+    frame_state: Tensor | None = None
 
 
 @dataclass
@@ -125,6 +141,8 @@ class RolloutBatch:
     selectable: np.ndarray | None = None
     cap_wait_exposure: np.ndarray | None = None
     scores: np.ndarray | None = None
+    margin_targets: np.ndarray | None = None
+    frame_boundaries: dict[int, Tensor] | None = None
 
 
 @dataclass(frozen=True)
