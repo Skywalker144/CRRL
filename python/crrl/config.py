@@ -234,8 +234,10 @@ class Config:
 
     def training_config(self) -> dict:
         data = self.serializable()
-        for key in ("device", "updates", "max_hours", "snapshot_every", "eval_every", "auto_plot", "max_snapshots"):
+        for key in ("device", "updates", "max_hours", "snapshot_every", "eval_every", "auto_plot"):
             del data["run"][key]
+        if self.selfplay.league_mode != "mixed_league":
+            del data["run"]["max_snapshots"]
         del data["environment"]["threads"]
         return data
 
