@@ -23,12 +23,15 @@ def counterfactual_regret(tree: ActionTree, q: Tensor, beta: float, *, mask: Ten
     return loss.mean() if mask is None else (loss * mask).sum() / mask.sum().clamp_min(1)
 
 
-def command_value_loss(q: Tensor, legal: Tensor, command: Tensor, target: Tensor, value: Tensor) -> Tensor:
+def command_value_loss(q: Tensor, legal: Tensor, command: Tensor, target: Tensor, value: Tensor,
+                       *, importance: Tensor | None = None) -> Tensor:
     """Fit the observed command and shrink unsupported alternatives toward the state value."""
-    observed = F.smooth_l1_loss(chosen(q, command), target.detach(), beta=0.1)
+    observed = F.smooth_l1_loss(chosen(q, command), target.detach(), beta=0.1, reduction="none")
+    if importance is not None:
+        observed = observed * importance.detach()
     other = legal.scatter(-1, command[:, None], False)
     anchoring = ((q - value.detach()[:, None]).square() * other).sum(-1) / other.sum(-1).clamp_min(1)
-    return observed + 0.05 * anchoring.mean()
+    return observed.mean() + 0.05 * anchoring.mean()
 
 
 def entropy_floor(entropy: tuple[Tensor, ...], alpha: float) -> Tensor:
