@@ -1,4 +1,4 @@
-"""Update-local FP32 policy logits for replay across stateless learner epochs."""
+"""Update-local FP32 policy logits indexed by rollout frame and seat."""
 
 from dataclasses import replace
 
@@ -29,7 +29,9 @@ class FrozenPolicyCache:
 
     def _allocate(self, logits):
         size = self.rows * sum(v[0].numel() * v.element_size() for parts in logits for v in parts)
-        if size <= device_cache_budget(self.device, self.minibatch):
+        budget = (device_cache_budget(self.device, self.minibatch)
+                  if self.device.type == "cuda" else 3 * 2**30)
+        if size <= budget:
             try:
                 self.storage = tuple(tuple(v.new_empty((self.rows, *v.shape[1:])) for v in parts)
                                      for parts in logits)
@@ -38,7 +40,7 @@ class FrozenPolicyCache:
                 # Free memory can change between the budget check and allocation.
                 pass
         # Bound pageable host storage for unusually large rollouts or ensembles.
-        if size > 3 * 2**30:
+        if size > 3 * 2**30 or self.device.type != "cuda":
             self.filling = False
             return
         self.event = torch.cuda.Event()
