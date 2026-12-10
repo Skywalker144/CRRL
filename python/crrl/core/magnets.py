@@ -15,7 +15,11 @@ from .schedules import scale
 
 
 def frozen_copy(model):
-    return deepcopy(model).eval().requires_grad_(False)
+    copy = deepcopy(model).eval().requires_grad_(False)
+    for layer in copy.modules():
+        if isinstance(layer, nn.LSTM):
+            layer.flatten_parameters()
+    return copy
 
 
 @torch.no_grad()
