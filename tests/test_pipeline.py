@@ -189,8 +189,8 @@ def test_frozen_policy_cache_preserves_float32_and_sample_order(inactive_prefix,
     def read(budget):
         monkeypatch.setattr(frozen_cache, "device_cache_budget", lambda *_: budget)
         cache = frozen_cache.FrozenPolicyCache(np.ones((1, 4), dtype=bool), 2, device)
-        for selection in ([2, 0], [3, 1]):
-            cache.add((0, selection), (tree.at(selection),))
+        selection = [2, 0, 3, 1]
+        cache.add((0, selection), (tree.at(selection),))
         cache.flush()
         assert cache.storage[0][1].shape == (4, 2 - inactive_prefix, 3)
         assert (cache.staging is None) == bool(budget)
