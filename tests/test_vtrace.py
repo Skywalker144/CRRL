@@ -6,7 +6,42 @@ import pytest
 import torch
 
 from crrl.core.action_space import ActionTree
-from crrl.core.returns import lambda_returns, vtrace_returns
+from crrl.core.returns import command_importance, lambda_returns, policy_estimates, vtrace_returns
+
+
+def test_tempered_vtrace_policy_gradient_keeps_the_rho_weighted_advantage():
+    mu = np.array([[.8, .2]])
+    pi = np.array([[.5, .5]])
+    values = np.array([[.5, .5], [0., 0.]])
+    _, advantage = policy_estimates(
+        values, np.array([[0., 1.]]), np.ones_like(mu, dtype=bool), np.ones_like(mu, dtype=bool),
+        policy_lam=.99, target_lam=.995, gamma=1., floor=1e-6,
+        correction=dict(log_pi=np.log(pi), log_mu=np.log(mu), rho_bar=1., c_bar=1.),
+    )
+    np.testing.assert_allclose(advantage, [[-.3125, .5]], atol=0, rtol=0)
+    second_logit = torch.zeros((), dtype=torch.float64, requires_grad=True)
+    log_policy = torch.stack((torch.zeros_like(second_logit), second_logit)).log_softmax(0)
+    (torch.as_tensor(mu * advantage) * log_policy).sum().backward()
+    # .8*(-.3125)*(-.5) + .2*(.5)*(.5)
+    assert second_logit.grad.item() == pytest.approx(.175)
+
+
+def test_command_value_importance_excludes_the_conditioned_command():
+    from crrl.core.regularizers import command_value_loss
+
+    # Two simultaneous-action samples. The first seat's command ratio is
+    # deliberately large. Its own position and the other seat's command and
+    # position must contribute, including ratios above one.
+    mu = np.full((1, 4, 2), .1)
+    pi = mu * np.array([[[8., .5], [2., .5], [.25, 2.], [.5, 2.]]])
+    weights = command_importance(np.log(pi), np.log(mu))
+    np.testing.assert_allclose(weights, [[.5, 2., 2., 1.]])
+    q = torch.full((2, 1), .5, requires_grad=True)
+    loss = command_value_loss(q, torch.ones_like(q, dtype=torch.bool), torch.zeros(2, dtype=torch.long),
+                              torch.tensor([0., 1.]), torch.zeros(2),
+                              importance=torch.as_tensor(weights[0, ::2]))
+    loss.backward()
+    torch.testing.assert_close(q.grad[:, 0], torch.tensor([.25, -1.]))
 
 def test_hand_computed_vtrace():
     # A two-step episode followed by a two-step fragment. The final row bootstraps an unfinished rollout.
