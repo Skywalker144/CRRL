@@ -13,10 +13,11 @@ import torch
 
 from .core.psro_solver import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
 from .core.trainer import device_generator, initialized, take_fields, verify_policy
+from .games.cr.adapter import initial_frame_state, observation_contract
 from .games.cr.catalog import CLASSIC6, CLASSIC_DECKS
 from .games.cr.parallel import OpeningPlan, opening_plan
 from .games.base import MatchResult
-from .provenance import digest, digest_stream, load, read_json, write_json
+from .provenance import load, read_json, write_json
 
 
 def load_entrant(adapter, entrant):
@@ -32,12 +33,21 @@ def load_entrant(adapter, entrant):
     return model.eval().requires_grad_(False)
 
 
+def digest_stream(stream):
+    """Hash an open evaluation input through EOF."""
+    full = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        full.update(block)
+    return full.hexdigest()
+
+
 def _cache_entrant(entrant, files):
     if isinstance(entrant, str) and entrant.startswith("bot:"):
         module = {"bot:ScriptedBot": "crforge_env.scripted", "bot:PekkaBot": "crrl.games.cr.pekka_bot"}.get(entrant)
         if module is None:
             raise ValueError(f"Unknown CR bot {entrant!r}")
-        return f"{entrant}:{digest(Path(find_spec(module).origin))}", entrant
+        fingerprint = hashlib.sha256(Path(find_spec(module).origin).read_bytes()).hexdigest()
+        return f"{entrant}:{fingerprint}", entrant
     if isinstance(entrant, dict):
         return None, entrant
     # Keep hashing and loading on the same inode when latest.pt is atomically replaced.
@@ -109,8 +119,14 @@ def _play(adapter, models, arena, pairs, seed, temperature):
     done = np.zeros(2 * pairs, dtype=bool)
     scores = np.empty(2 * pairs)
     orders = np.zeros((4 * pairs, len(adapter.head_names)), dtype=np.int64)
+    contracts = tuple(observation_contract(model) for model in models)
+    memory = [initial_frame_state(model, len(orders), adapter.device)
+              if getattr(model, "frame_hidden", None) is not None else None for model in models]
     for _ in range(adapter.max_steps):
-        public = arena.observe().public
+        if hasattr(arena, "observe_views"):
+            views = arena.observe_views(contracts)
+        else:
+            views = {key: arena.observe().public for key in dict.fromkeys(contracts)}
         live = (np.flatnonzero(~done[:pairs]), pairs + np.flatnonzero(~done[pairs:]))
         orders.fill(0)
         for i, model in enumerate(models):
@@ -118,18 +134,26 @@ def _play(adapter, models, arena, pairs, seed, temperature):
             # entrants exchange names. Each leg keeps its own physical-seat RNG.
             blue, red = 2 * live[i], 2 * live[1 - i] + 1
             seats = np.concatenate((blue, red))
-            obs = take_fields(public, seats)
+            obs = take_fields(views[contracts[i]], seats)
             if isinstance(model, str):
                 orders[seats] = arena.bot(model, obs, seats)
             else:
                 uniforms = torch.cat([torch.rand((len(rows), 2), device="cpu", generator=generator)
                                       for rows, generator in ((blue, streams[i][0]), (red, streams[1 - i][1]))])
                 capacity = min(2 * pairs, 16) if len(seats) <= 16 else 2 * pairs
-                out = adapter.act(model, obs, None, temperature, uniforms=uniforms, graph_rows=capacity)
+                state = memory[i]
+                options = {"frame_state": state[seats]} if state is not None else {}
+                out = adapter.act(model, obs, None, temperature, uniforms=uniforms, graph_rows=capacity, **options)
                 orders[seats] = out.actions.cpu().numpy()
+                if state is not None:
+                    state[seats] = out.frame_state
         step = arena.step(orders)
         fresh = ~done & step.done
         scores[fresh] = step.score[fresh]
+        if fresh.any():
+            for state in memory:
+                if state is not None:
+                    state[fresh.repeat(2)] = 0
         done |= fresh
         if done.all():
             break
@@ -162,7 +186,7 @@ def match(adapter, left, right, *, pairs: int, seed: int, temperature: float = 1
                 if left_hash and right_hash:
                     reverse_cache = left_hash > right_hash
                     identity = dict(entrants=sorted((left_hash, right_hash)), runtime=adapter.evaluation_identity(),
-                                    pairs=pairs, seed=seed, temperature=temperature, opening=vars(opening), version=6)
+                                    pairs=pairs, seed=seed, temperature=temperature, opening=vars(opening), version=7)
                     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
                     cache_file = cache / f"{key}.json"
                     if cache_file.is_file():

@@ -1,4 +1,6 @@
-"""CR M1 observations, stateless BattleNet and graph-backed inference."""
+"""CR observations, public policies and graph-backed inference."""
+
+from hashlib import sha256
 
 import numpy as np
 import torch
@@ -8,16 +10,17 @@ from ...config import CR_SLOT_KL_INITIAL, Config
 from ...core.action_space import (ActionTree, Head, categorical_entropy, categorical_kl, chosen,
                                   logsumexp, row, weighted)
 from ...core.schedules import scale
-from ...provenance import digest
-from ..base import MetricRatio, PolicyOutput, Prediction, frame_rows, to_device
-from .actor import Actor, sample_heads
-from .arena import DECISION_SECONDS, OBS_VERSION
+from ..base import MetricRatio, PolicyOutput, Prediction, RolloutFrames, frame_rows, to_device
+from .actor import Actor, actor_forward, sample_heads
+from .arena import DECISION_SECONDS, OBS_VERSION, V5_OBS_VERSION
 from .architectures import BattleNetV4
-from .battle import CommandCritic
-from .catalog import CLASSIC6, CLASSIC_DECKS, FIELDS, Catalog, pool_names
+from .battle import MAX_ENTITY_TOKENS, CommandCritic
+from .battlenet_v5 import BattleNetV5, V5Auxiliary
+from .catalog import CLASSIC6, CLASSIC_DECKS, FIELDS, Catalog, digest as descriptor_digest, pool_names
 from .parallel import ArenaSession
 from .runtime import prepare_runtime
-from .targets import auxiliary
+from .privileged_critic import PrivilegedCritic
+from .targets import auxiliary, v5_auxiliary
 
 CARD_FAMILIES = ("troop", "building", "spell")
 
@@ -37,28 +40,53 @@ def compact_entities(entities):
 DEAL_VERSION = 3
 
 
-def arena_model_identity(arena):
-    return {"game": "cr", "obs": OBS_VERSION, "data": arena.v.data_version,
+def observation_version(config):
+    return V5_OBS_VERSION if config.network.arch == "battlenet_v5" else OBS_VERSION
+
+
+def observation_contract(model):
+    return (getattr(model, "observation_version", OBS_VERSION), getattr(model, "enemy_elixir_input", True),
+            getattr(model, "frame_hidden", None) is None)
+
+
+def initial_frame_state(model, rows, device):
+    hidden = getattr(model, "frame_hidden", None)
+    return torch.zeros((rows, 2, hidden), dtype=torch.float32, device=device) if hidden is not None else None
+
+
+def arena_model_identity(arena, version=OBS_VERSION):
+    descriptors = arena.catalog.descriptor_signature
+    if version == V5_OBS_VERSION:
+        descriptors = descriptor_digest((descriptors, arena.catalog.public_unit_cost, arena.v.buff_names,
+                                         arena.catalog.buff_matrix(arena.v.buff_names).tolist()))
+    return {"game": "cr", "obs": version, "data": arena.v.data_version,
             "vocabulary": arena.v.vocabulary_hash, "content_sha": arena.v.content_sha,
             "mask_version": arena.v.metadata["mask_version"],
-            "descriptors": arena.catalog.descriptor_signature}
+            "descriptors": descriptors}
 
 
-def arena_identity(arena, deck, pool):
-    return dict(model=arena_model_identity(arena), deck=deck, pool=pool,
+def arena_identity(arena, deck, pool, version=OBS_VERSION):
+    return dict(model=arena_model_identity(arena, version), deck=deck, pool=pool,
                 deal_version=DEAL_VERSION, catalog=arena.catalog.signature,
                 pool_names=list(arena.catalog.names))
 
 
-def model_inputs(arena):
+def model_inputs(arena, version=OBS_VERSION):
     names = ("", *arena.v.vocabulary)
-    return (len(names) - 1, torch.from_numpy(arena.audited_ids),
-            torch.from_numpy(arena.catalog.matrix(names)),
-            torch.from_numpy(arena.catalog.matrix(names, entity=True, public_effects=True)))
+    common = (len(names) - 1, torch.from_numpy(arena.audited_ids),
+              torch.from_numpy(arena.catalog.matrix(names)),
+              torch.from_numpy(arena.catalog.matrix(names, entity=True, public_effects=True)))
+    if version == V5_OBS_VERSION:
+        return (*common, torch.from_numpy(arena.catalog.buff_matrix(arena.v.buff_names)))
+    return common
 
 
-def make_model(config, vocab, candidate_ids, card_static, entity_static):
+def make_model(config, vocab, candidate_ids, card_static, entity_static, buffs=None):
     n = config.network
+    if n.arch == "battlenet_v5":
+        if buffs is None:
+            raise ValueError("BattleNetV5 requires the runtime buff vocabulary")
+        return BattleNetV5(config, vocab, candidate_ids, card_static, entity_static, buffs)
     model = BattleNetV4(vocab, n.width, n.layers, n.heads, len(FIELDS), candidate_ids=candidate_ids,
                         game_prior=config.selfplay.prior_mode == "game_default", auxiliary=n.auxiliary,
                         wait_reference=0.94 if config.selfplay.prior_decay_updates else 0.93)
@@ -105,30 +133,54 @@ class Adapter:
                 names = ("", *arena.v.vocabulary)
                 self._card_ids = {name: idx for idx, name in enumerate(names) if name}
                 self._card_names = names
-                self._identity = arena_identity(arena, self.config.environment.deck, self.config.environment.pool)
-                self._blueprint = model_inputs(arena)
+                self._identities = {v: arena_identity(arena, self.config.environment.deck,
+                                                      self.config.environment.pool, v)
+                                    for v in (OBS_VERSION, V5_OBS_VERSION)}
+                self._blueprint = model_inputs(arena, V5_OBS_VERSION)
             finally:
                 session.close()
-        return self._blueprint
+        return self._blueprint if observation_version(self.config) == V5_OBS_VERSION else self._blueprint[:4]
 
     def identity(self):
         self.blueprint()
-        return self._identity
+        return self._identities[observation_version(self.config)]
 
     def model_identity(self):
         return self.identity()["model"]
 
+    def model_identity_for(self, config):
+        self.blueprint()
+        return self._identities[observation_version(config)]["model"]
+
     def evaluation_identity(self):
         if not hasattr(self, "_evaluation_identity"):
             runtime = prepare_runtime()
-            jars = {path.name: digest(path) for path in sorted((runtime.install / "lib").glob("*.jar"))}
+            jars = {path.name: sha256(path.read_bytes()).hexdigest()
+                    for path in sorted((runtime.install / "lib").glob("*.jar"))}
             gpu = (torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else None)
-            self._evaluation_identity = dict(environment=self.identity(), jars=jars, torch=str(torch.__version__),
+            self.blueprint()
+            self._evaluation_identity = dict(environment=self._identities[OBS_VERSION],
+                                             views=[self._identities[v]["model"] for v in (OBS_VERSION, V5_OBS_VERSION)],
+                                             jars=jars, torch=str(torch.__version__),
                                              device=str(self.device), gpu=gpu, bf16=self.config.train.bf16)
         return self._evaluation_identity
 
     def model(self, config=None):
-        return make_model(config or self.config, *self.blueprint())
+        self.blueprint()
+        source = config or self.config
+        inputs = self._blueprint if observation_version(source) == V5_OBS_VERSION else self._blueprint[:4]
+        return make_model(source, *inputs)
+
+    def privileged_critic(self):
+        if observation_version(self.config) != V5_OBS_VERSION:
+            return None
+        vocab, _, card, entity, buffs = self.blueprint()
+        return PrivilegedCritic(vocab, card, entity, buffs)
+
+    def value_prediction(self, model, private, public):
+        with torch.autocast(self.device.type, dtype=torch.bfloat16,
+                            enabled=self.device.type == "cuda" and self.config.train.bf16):
+            return model(private, public)
 
     def critic(self):
         if self.config.selfplay.cf_regret_weight:
@@ -172,24 +224,46 @@ class Adapter:
                     F.pad(mask, (0, 0, 1, 0)), inactive_prefix=1)
         return ActionTree.from_logits(cmd, legal, head)
 
-    def act_group(self, model, obs, seats, generator, temperature=1.0):
-        return self.act(model, obs, generator, temperature, seats=seats)
+    def act_group(self, model, obs, seats, generator, temperature=1.0, *, frame_state=None):
+        return self.act(model, obs, generator, temperature, seats=seats, frame_state=frame_state)
 
-    def act(self, model, obs, generator, temperature=1.0, *, uniforms=None, graph_rows=None, seats=None):
+    def actor(self, model):
+        actor = self._actors.get(model)
+        if actor is None:
+            actor = self._actors[model] = Actor(model, self.device, bf16=self.config.train.bf16)
+        return actor
+
+    def replay_frame(self, model, obs, seats, frame_state, *, policy=False, capture=None):
+        mode = "policy" if policy else "state"
+        if capture is None:
+            capture = self.config.train.cuda_graph and self.config.train.behavior_temperature == 1
+        if capture and self.device.type == "cuda":
+            capacity = max(8, 1 << (len(seats) - 1).bit_length())
+            out = self.actor(model)(obs, np.zeros((len(seats), 2), np.float32), padded_rows=capacity,
+                                    seats=seats, frame_state=frame_state, mode=mode)
+        else:
+            z = {key: to_device(field[seats], self.device) for key, field in obs.items()}
+            out = actor_forward(model, z, frame_state, self.config.train.bf16, frame_state, mode)
+        if policy:
+            cmd, pos, mask, state = out
+            return self.distribution(cmd, pos, mask, normalized=True), state
+        return out[0]
+
+    def act(self, model, obs, generator, temperature=1.0, *, uniforms=None, graph_rows=None, seats=None,
+            frame_state=None):
         capture = graph_rows is not None or self.config.train.cuda_graph
         if capture and self.device.type == "cuda" and temperature == 1.0:
-            actor = self._actors.get(model)
-            if actor is None:
-                actor = self._actors[model] = Actor(model, self.device, bf16=self.config.train.bf16)
+            actor = self.actor(model)
             rows = len(obs["ent"]) if seats is None else len(seats)
             if uniforms is None:
                 uniforms = torch.rand((rows, 2), generator=generator, device="cpu")
             capacity = graph_rows or max(8, 1 << (rows - 1).bit_length())
-            action, logp, value, shape = actor(obs, uniforms.numpy(), padded_rows=capacity, seats=seats)
-            return PolicyOutput(action, logp, value, shape=shape)
+            action, logp, value, shape, *memory = actor(obs, uniforms.numpy(), padded_rows=capacity,
+                                                       seats=seats, frame_state=frame_state)
+            return PolicyOutput(action, logp, value, shape=shape, frame_state=memory[0] if memory else None)
         if seats is not None:
             obs = {key: value[seats] for key, value in obs.items()}
-        pred = self.forward(model, tensors(obs, self.device))
+        pred = self.forward(model, tensors(obs, self.device), rollout=True, frame_state=frame_state)
         cmd = pred.policy.cmd
         pos = pred.policy.heads[0].logits[..., 1:, :]
         behavior = None
@@ -208,18 +282,48 @@ class Adapter:
             if temperature != 1:
                 behavior = torch.stack((chosen(cmd, c), chosen(row(pos, (c - 1).clamp_min(0)), g)
                                         .masked_fill(c == 0, 0)), -1)
-        return PolicyOutput(actions, pred.policy.selected(actions)[0], pred.value.sigmoid(), shape=pred.shape,
-                            behavior_logp=behavior)
+        return PolicyOutput(actions, pred.policy.selected(actions)[0],
+                            pred.value.sigmoid() if pred.value is not None else None, shape=pred.shape,
+                            behavior_logp=behavior, frame_state=pred.frame_state)
 
-    def forward(self, model, obs, *, auxiliary=False, with_command_features=False):
+    def forward(self, model, obs, *, auxiliary=False, with_command_features=False, rollout=False,
+                frame_state=None):
+        with_value = getattr(model, "rollout_values", True) or (not rollout and auxiliary)
         with torch.autocast(self.device.type, dtype=torch.bfloat16,
                             enabled=self.device.type == "cuda" and self.config.train.bf16):
-            cmd, pos, value, mask, *extra = model(obs, with_aux=auxiliary, with_shape=True,
-                                                 with_command_features=with_command_features)
+            args = dict(with_aux=auxiliary, with_shape=True, with_command_features=with_command_features,
+                        with_value=with_value)
+            if frame_state is None:
+                outputs = model(obs, **args)
+            else:
+                outputs, frame_state = model(obs, frame_state=frame_state, **args)
+        return self.prediction(outputs, with_command_features, frame_state)
+
+    def prediction(self, outputs, with_command_features, frame_state=None, rows=None):
+        cmd, pos, value, mask, *extra = outputs
         features = extra.pop() if with_command_features else None
+        aux = extra[0] if len(extra) == 2 else ()
+        if rows is not None:
+            cmd, pos, mask = cmd[rows], pos[rows], mask[rows]
+            value = value[rows] if value is not None else None
+            features = features[rows] if features is not None else None
+            if aux:
+                aux = V5Auxiliary(*(x[rows] for x in aux))
         return Prediction(self.distribution(cmd, pos, mask, normalized=True), value,
-                          aux=extra[0] if len(extra) == 2 else (),
-                          shape=extra[-1], command_features=features)
+                          aux=aux, shape=extra[-1], command_features=features, frame_state=frame_state)
+
+    def forward_chunk(self, model, public, state, live, rows, *, auxiliary=False, with_command_features=False):
+        with torch.autocast(self.device.type, dtype=torch.bfloat16,
+                            enabled=self.device.type == "cuda" and self.config.train.bf16):
+            outputs, states = model.forward_chunk(public, state, live, with_aux=auxiliary,
+                                                   with_command_features=with_command_features)
+        return self.prediction(outputs, with_command_features, states, rows)
+
+    def burn_in(self, model, public, state, live):
+        with torch.autocast(self.device.type, dtype=torch.bfloat16,
+                            enabled=self.device.type == "cuda" and self.config.train.bf16):
+            _, states = model.forward_chunk(public, state, live, state_only=True)
+        return states[-1]
 
     def forward_policy(self, model, obs):
         with torch.autocast(self.device.type, dtype=torch.bfloat16,
@@ -228,8 +332,17 @@ class Adapter:
         return self.distribution(cmd, pos, mask, normalized=True)
 
     def rows(self, frames, times, seats, device):
-        prepare = ("ent", compact_entities) if self.config.train.compact_learner_entities else None
-        return frame_rows(frames, times, seats, device, padded=("events", 2), prepare_field=prepare)
+        prepare = width = None
+        if self.config.train.compact_learner_entities:
+            if observation_version(self.config) == OBS_VERSION:
+                prepare = ("ent", compact_entities)
+            else:
+                if not isinstance(frames, RolloutFrames):
+                    frames = RolloutFrames(frames)
+                used = np.flatnonzero(frames.columns[0]["ent"][times, seats, :, -1].any(axis=0))
+                width = max(MAX_ENTITY_TOKENS, (int(used[-1]) // 8 + 1) * 8) if len(used) else MAX_ENTITY_TOKENS
+        return frame_rows(frames, times, seats, device, padded=("events", 2), prepare_field=prepare,
+                          entity_width=width)
 
     @staticmethod
     def idle(actions):
@@ -375,6 +488,9 @@ class Adapter:
             active = torch.tensor([self._card_ids[name] for name in self.catalog.names])
             self._candidate_ids = audited.to(self.device)
             self._active_cards = torch.isin(audited, active).to(self.device)
+        if isinstance(pred.aux, V5Auxiliary):
+            return v5_auxiliary(pred, targets, index, self.device, self._candidate_ids,
+                                self._active_cards, metrics=self.last_aux_metrics)
         return auxiliary(pred, targets, index, mask, self.device, self._candidate_ids,
                          self._active_cards, metrics=self.last_aux_metrics)
 

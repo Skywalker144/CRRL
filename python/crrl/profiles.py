@@ -7,7 +7,7 @@ from types import UnionType
 from typing import get_args, get_origin, get_type_hints
 
 from . import ROOT
-from .config import Config, FILES, PARTS
+from .config import Config, FILES, PARTS, Network, inactive_fields
 
 GROUPS = {
     "environment": ("arena", "sampling"),
@@ -118,6 +118,10 @@ def load_profile(path: str | Path) -> tuple[Config, Path | None]:
             schema["run_dir"] = str
         settings, origins = read_sections(directory / FILES[section], {section: schema},
                                           {name: section for name in GROUPS[section]})
+        if section in ("network", "train"):
+            n = Network(**settings[section]) if section == "network" else data["network"]
+            if keys := settings[section].keys() & inactive_fields(section, n.arch, n.memory_mode):
+                raise ValueError(f"Settings {sorted(keys)} require a matching network mode in {directory / FILES[section]}")
         if section == "run" and (value := settings[section].pop("run_dir", None)) is not None:
             output = (origins["run", "run_dir"].parent / value).resolve()
         data[section] = cls(**settings[section])

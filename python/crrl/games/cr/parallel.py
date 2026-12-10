@@ -5,9 +5,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..base import Observation, Transition
-from .arena import DECISION_SECONDS, Arena
+from .arena import DECISION_SECONDS, HP, OBS_VERSION, V5_ENTITY, V5_OBS_VERSION, V5_TIMERS, Arena
 from .catalog import CLASSIC_DECKS
-from .targets import LeagueTargets
+from .targets import LeagueTargets, V5Targets
 
 
 def deal_plan(catalog, deck, seeds, batch_seed):
@@ -70,6 +70,104 @@ def critic_observation(arena):
                 field=field.reshape(arena.b, -1))
 
 
+class PrivilegedObservation:
+    def __init__(self, arena):
+        self.arena = arena
+        simple = {k for k in V5_ENTITY + V5_TIMERS
+                  if k not in ("dx", "dy") and (k == "buff_count" or not k.startswith("buff_"))}
+        # Velocity is absent from the true registry. The public token summary retains it.
+        names = {"entity.present", "entity.target.true", "entity.buff.true", "entity.buff_ms.true"}
+        names.update("entity." + k + ".true" for k in simple)
+        names.update("enemy." + k + ".true" for k in (
+            "hand.card", "hand.cost", "hand.pending", "hand.refill_ms", "queue", "elixir",
+            "elixir_reserved", "pending.card", "pending.x", "pending.y", "pending.ticks",
+        ))
+        self.fields = arena.registry.view(arena.v.fields, names)
+
+    def entities(self):
+        a, fields = self.arena, self.fields
+        present = fields["entity.present"].astype(bool)
+        counts = present.sum(1)
+        width = max(1, int(counts.max()))
+        batch = a.rows[:, None] // 2
+        if np.array_equal(present, np.arange(present.shape[1]) < counts[:, None]):
+            rows = np.arange(width)[None, :]
+        else:
+            rows = np.argsort(~present, axis=1, kind="stable")[batch[:, 0], :width]
+        seat = a.rows[:, None] % 2
+        raw = np.empty((a.b, width, len(V5_ENTITY) + len(V5_TIMERS)), np.int32)
+        target = fields["entity.target.true"][batch, rows] >= 0
+        for i, key in enumerate(V5_ENTITY + V5_TIMERS):
+            if key in ("dx", "dy"):
+                raw[..., i] = 0
+                continue
+            if key.startswith("buff_ms_"):
+                value = fields["entity.buff_ms.true"][batch, rows, int(key[-1])]
+            elif key.startswith("buff_") and key != "buff_count":
+                value = fields["entity.buff.true"][batch, rows, int(key[-1])]
+            else:
+                value = fields["entity." + key + ".true"][batch, rows]
+            if key == "side":
+                value = np.where(value < 2, value ^ seat, value)
+            if key in ("x", "target_x", "aim_x"):
+                known = target if key == "target_x" else value >= 0
+                value = np.where((seat == 0) & known, 18000 - value, value)
+            if key in ("y", "target_y", "aim_y"):
+                known = target if key == "target_y" else value >= 0
+                value = np.where((seat == 1) & known, 32000 - value, value)
+            raw[..., i] = value
+        return a.pack_v5(raw, counts[batch[:, 0]], target)
+
+    def snapshot(self):
+        a, fields = self.arena, self.fields
+        def enemy(key):
+            view = fields["enemy." + key + ".true"]
+            return view.reshape(a.b, *view.shape[2:])
+
+        own_hand, own_queue = a.get("hand_card"), a.get("queue")
+        enemy_hand, enemy_queue = enemy("hand.card"), enemy("queue")
+        own_cards = np.column_stack((own_hand, own_queue))
+        enemy_cards = np.column_stack((enemy_hand, enemy_queue))
+        own_visible = (own_cards[..., None] == a.get("enemy_seen")[a.rows ^ 1, None]).any(-1) & (own_cards >= 0)
+        enemy_visible = (enemy_cards[..., None] == a.get("enemy_seen")[:, None]).any(-1) & (enemy_cards >= 0)
+        def card_state(cost, pending, visible):
+            b = len(cost)
+            return np.stack((np.broadcast_to(np.arange(8) / 7, (b, 8)), np.pad(cost / 10, ((0, 0), (0, 4))),
+                             np.pad(pending, ((0, 0), (0, 4))), visible), -1)
+
+        own_pending = a.get("pending_card")
+        enemy_pending = enemy("pending.card")
+        pending_cards = np.column_stack((own_pending, enemy_pending)) + 1
+        pending = np.stack([np.column_stack((a.get("pending_" + k), top - enemy("pending." + k)
+                                              if top else enemy("pending." + k)))
+                            for k, top in (("x", 18000), ("y", 32000), ("ticks", 0))], -1)
+        pending[a.flips, :, 0] = 18000 - pending[a.flips, :, 0]
+        pending[pending_cards == 0] = 0
+        resources = np.column_stack((a.get("elixir"), a.get("elixir_reserved"),
+                                     enemy("elixir"), enemy("elixir_reserved"),
+                                     a.get("hand_refill_ms") * 50, enemy("hand.refill_ms") * 50)) / 100000
+        return dict(
+            **self.entities(), cards=np.column_stack((own_cards, enemy_cards)).astype(np.int16) + 1,
+            card_state=np.concatenate((card_state(a.get("hand_cost"), a.get("hand_pending"), own_visible),
+                                       card_state(enemy("hand.cost"), enemy("hand.pending"), enemy_visible)),
+                                      1).astype(np.float16),
+            pending_card=pending_cards.astype(np.int16),
+            pending_state=(pending / np.array([18000, 32000, 20])).astype(np.float16),
+            resources=resources.astype(np.float16),
+        )
+
+
+def terminal_margin(hp, crowns, scale):
+    """One signed score per game from both physical seats' three raw tower HPs."""
+    low = np.where(hp > 0, hp, np.iinfo(np.int32).max)
+    low[..., 0] = hp[..., 0]
+    minimum = low.min(-1)
+    margin = (2 * (crowns[:, 0] - crowns[:, 1]) + (minimum[:, 0] - minimum[:, 1]) / scale) / 7
+    if np.any(np.abs(margin) > 1 + 1e-6):
+        raise ValueError("CR terminal margin outside [-1, 1]")
+    return margin.astype(np.float32)
+
+
 def cap_wait_step(duration, selectable_cap, wait, grace):
     elapsed = duration + DECISION_SECONDS
     exposure = np.where(selectable_cap, np.clip(elapsed - grace, 0, DECISION_SECONDS), 0)
@@ -82,6 +180,8 @@ class ArenaSession:
         self.arena = Arena(games, adapter.config.environment.threads, fast_headers=True,
                            catalog=adapter.catalog)
         self.training = training
+        self.v5 = adapter.config.network.arch == "battlenet_v5"
+        self.privileged = PrivilegedObservation(self.arena) if self.training and self.v5 else None
         self.done = np.zeros(games, dtype=bool)
         if training:
             self.arena.flip_seed = adapter.config.run.seed
@@ -99,9 +199,15 @@ class ArenaSession:
         arena.plan = opening.as_dict()
         arena.reset(self.seeds)
         self.done.fill(False)
-        self.target_collector = LeagueTargets(arena) if self.training and config.train.auxiliary_weight else None
-        self.shaping = self.training and shaping
+        collector = V5Targets if self.v5 else LeagueTargets
+        self.target_collector = collector(arena) if self.training and config.train.auxiliary_weight else None
+        self.shaping = self.training and (shaping or self.v5)
         self.previous = potential(arena) if self.shaping else None
+        if self.training and self.v5:
+            maxima = np.column_stack([arena.get(k.replace("_hp", "_max_hp")) for k in HP[:3]])
+            self.margin_scale = maxima.reshape(arena.games, 2, 3).max((1, 2))
+            self.predrain = np.full(arena.games, np.nan, dtype=np.float32)
+            self.margin = np.empty(arena.games, dtype=np.float32)
         self.cap_grace = config.train.cap_wait_grace_seconds
         self.cap_duration = (np.zeros(arena.b, dtype=np.float32)
                              if self.training and config.train.cap_wait_cost_per_second else None)
@@ -122,15 +228,31 @@ class ArenaSession:
 
     def record_targets(self):
         if self.target_collector is not None:
-            self.target_collector.record(self.arena)
+            if self.v5:
+                self.target_collector.record(self.arena, self.entity_rows)
+            else:
+                self.target_collector.record(self.arena)
 
     def observe(self, *, training=False, defer_targets=False):
-        public = self.arena.observe()
+        version = V5_OBS_VERSION if self.v5 else OBS_VERSION
+        tag_entities = self.v5 and training and self.target_collector is not None
+        include_events = self.adapter.config.network.memory_mode != "frame_lstm"
+        value = self.arena.observe(version, self.adapter.config.enemy_elixir_input(), include_events,
+                                   entity_rows=tag_entities)
+        if tag_entities:
+            public, self.entity_rows = value
+        else:
+            public = value
         if training and not defer_targets:
             self.record_targets()
         private = (critic_observation(self.arena)
                    if training and self.training and self.adapter.config.selfplay.cf_regret_weight else {})
-        return Observation(public, private)
+        privileged = self.privileged.snapshot() if training and self.privileged is not None else None
+        return Observation(public, private, privileged)
+
+    def observe_views(self, contracts):
+        history = self.arena.history(self.arena.get("tick"))
+        return {key: self.arena.observe(*key, history=history) for key in dict.fromkeys(contracts)}
 
     def step(self, actions):
         arena = self.arena
@@ -150,6 +272,8 @@ class ArenaSession:
             raise RuntimeError(f"CR simulator rejected trajectory: {arena.incidents}")
         done = arena.v.dones.astype(bool) & ~self.done
         self.done |= done
+        if self.training and self.v5:
+            self.record_terminal(done, live[::2])
         if self.cap_duration is not None:
             self.cap_duration[done.repeat(2)] = 0
         scores = arena.v.rewards
@@ -164,6 +288,20 @@ class ArenaSession:
             delta = 0.2 * (king[:, 0] - king[:, 1])
             reward = ((after - before + np.column_stack((delta, -delta)).reshape(-1)) * live).astype(np.float32)
         return Transition(done, (scores[:, 0] + 1) * 0.5, reward, cap_wait_exposure=cap_exposure)
+
+    def record_terminal(self, done, live):
+        arena = self.arena
+        candidates = np.flatnonzero(live & np.isnan(self.predrain) & (arena.get("section_left_ms")[::2] <= 0))
+        entered = [g for g in candidates if 0 < arena.matches[g].getTiebreakMs() <= 3250]
+        if not entered and not done.any():
+            return
+        hp = np.column_stack([arena.get(k) for k in HP[:3]]).reshape(arena.games, 2, 3)
+        crowns = arena.get("crowns").reshape(arena.games, 2)
+        margin = terminal_margin(hp, crowns, self.margin_scale)
+        self.predrain[entered] = margin[entered]
+        self.margin[done] = np.where(np.isnan(self.predrain[done]), margin[done], self.predrain[done])
+        if done.any() and self.target_collector is not None:
+            self.target_collector.record_terminal(arena, done)
 
     def bot(self, name, obs, seats):
         if not hasattr(self, "_bots"):

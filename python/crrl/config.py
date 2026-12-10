@@ -22,6 +22,9 @@ class Network:
     heads: int = 8
     auxiliary: bool = True
     arch: str = field(default="battlenet_v4", kw_only=True)
+    memory_mode: str = field(default="stateless", kw_only=True)
+    enemy_elixir_input: bool | None = field(default=None, kw_only=True)
+    frame_hidden: int = field(default=256, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -125,6 +128,13 @@ class Train:
     event_lambdas: tuple[float, ...] = field(default=(), kw_only=True)
     cap_wait_cost_per_second: float = field(default=0.0, kw_only=True)
     cap_wait_grace_seconds: float = field(default=1.0, kw_only=True)
+    critic_lr: float = field(default=1e-4, kw_only=True)
+    critic_epochs: int = field(default=2, kw_only=True)
+    critic_minibatch: int = field(default=512, kw_only=True)
+    critic_margin_weight: float = field(default=0.25, kw_only=True)
+    critic_shape_weight: float = field(default=0.25, kw_only=True)
+    recurrent_chunk_len: int = field(default=32, kw_only=True)
+    recurrent_burn_in: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -151,6 +161,19 @@ LEGACY_PFSP_FIELDS = frozenset({
     "pfsp_adaptive", "historical_ratio_min", "historical_ratio_max",
     "pfsp_target_score", "pfsp_adaptive_gain", "pfsp_forget_rate",
 })
+V5_FIELDS = {
+    "network": {"memory_mode", "enemy_elixir_input"},
+    "train": {"critic_lr", "critic_epochs", "critic_minibatch", "critic_margin_weight", "critic_shape_weight"},
+}
+FRAME_FIELDS = {"network": {"frame_hidden"},
+                "train": {"recurrent_chunk_len", "recurrent_burn_in"}}
+
+
+def inactive_fields(section, arch, mode):
+    result = set() if arch == "battlenet_v5" else set(V5_FIELDS.get(section, ()))
+    if arch != "battlenet_v5" or mode != "frame_lstm":
+        result.update(FRAME_FIELDS.get(section, ()))
+    return result
 
 MAGNETS = {"none", "uniform", "emagnet_rev", "emagnet_fwd", "window_rev",
            "window_fwd", "mix_rev", "rnad"}
@@ -167,9 +190,18 @@ class Config:
     run: Run
 
     def serializable(self) -> dict:
-        return {name: {key: list(value) if isinstance(value, tuple) else value
-                       for key, value in asdict(getattr(self, name)).items()}
+        v5 = self.network.arch == "battlenet_v5"
+        data = {name: {key: list(value) if isinstance(value, tuple) else value
+                       for key, value in asdict(getattr(self, name)).items()
+                       if key not in inactive_fields(name, self.network.arch, self.network.memory_mode)}
                 for name in PARTS}
+        if v5:
+            data["network"]["enemy_elixir_input"] = self.enemy_elixir_input()
+        return data
+
+    def enemy_elixir_input(self) -> bool:
+        setting = self.network.enemy_elixir_input
+        return self.network.memory_mode == "stateless" if setting is None else setting
 
     @classmethod
     def from_dict(cls, data: dict) -> "Config":
@@ -185,9 +217,12 @@ class Config:
                 return item
             raise ValueError(f"Invalid type for {field}")
 
+        network = data["network"] if isinstance(data["network"], dict) else {}
         parts = {}
         for name, part in PARTS.items():
             schema = get_type_hints(part)
+            for key in inactive_fields(name, network.get("arch"), network.get("memory_mode")):
+                del schema[key]
             raw = data[name]
             optional = LEGACY_PFSP_FIELDS if part is SelfPlay else ()
             if (not isinstance(raw, dict) or set(raw) - schema.keys()
@@ -196,6 +231,13 @@ class Config:
             parts[name] = part(**{key: value(schema[key], item, f"{name}.{key}")
                                  for key, item in raw.items()})
         return cls(**parts).validate()
+
+    def training_config(self) -> dict:
+        data = self.serializable()
+        for key in ("device", "updates", "max_hours", "snapshot_every", "eval_every", "auto_plot", "max_snapshots"):
+            del data["run"][key]
+        del data["environment"]["threads"]
+        return data
 
     def signature(self) -> dict:
         return {"network": self.serializable()["network"],
@@ -219,7 +261,26 @@ class Config:
                 values = value if isinstance(value, tuple) else (value,)
                 require(all(not isinstance(v, float) or math.isfinite(v) for v in values),
                         f"{raw.name} must be finite")
-        require(n.arch == "battlenet_v4", "Expected network.arch = battlenet_v4")
+        require(n.arch in {"battlenet_v4", "battlenet_v5"}, "Unknown network.arch")
+        if n.arch == "battlenet_v5":
+            require(n.memory_mode in {"stateless", "event_lstm", "frame_lstm"}, "Unknown network.memory_mode")
+            require(n.memory_mode == "stateless" or not self.enemy_elixir_input(),
+                    f"{n.memory_mode} requires enemy_elixir_input = false")
+            require(n.heads > 0 and n.width == 32 * n.heads, "BattleNetV5 requires head dimension 32")
+            require(min(t.critic_lr, t.critic_epochs, t.critic_minibatch, t.value_weight) > 0
+                    and min(t.critic_margin_weight, t.critic_shape_weight) > 0, "Invalid V5 Critic settings")
+        for name in V5_FIELDS:
+            part, default = getattr(self, name), PARTS[name]()
+            require(all(getattr(part, k) == getattr(default, k)
+                        for k in inactive_fields(name, n.arch, n.memory_mode)),
+                    "V5 and recurrent configuration fields require their matching network mode")
+        if n.memory_mode == "frame_lstm":
+            require(all(type(value) is int for value in (n.frame_hidden, t.recurrent_chunk_len, t.recurrent_burn_in))
+                    and n.frame_hidden > 0 and 0 < t.recurrent_chunk_len <= t.minibatch
+                    and 0 <= t.recurrent_burn_in < t.recurrent_chunk_len,
+                    "Expected positive frame_hidden and chunk length, with burn-in shorter than a chunk")
+            require(not (s.magnet_mode.startswith("emagnet_") and s.magnet_ema_interval == "step"),
+                    "frame_lstm requires magnet_ema_interval = update with EMAgnet")
         require(e.deck in {"classic6", "random"} or e.deck in CLASSIC_DECKS, "Invalid CR deck")
         require(e.pool == "full112" or e.deck == "random" and e.pool == "classic32",
                 "CR pool can select classic32 for random decks or use full112")
