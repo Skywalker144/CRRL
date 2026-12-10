@@ -1,6 +1,6 @@
 # CRRL
 
-CRRL trains and evaluates Clash Royale policies in two-player, zero-sum crforge Ladder battles. BattleNetV4 uses one stateless policy and observation contract for fixed mirrors, the six classic decks, and random decks from the 32- or 112-card pool.
+CRRL trains and evaluates Clash Royale policies in two-player, zero-sum crforge Ladder battles. BattleNetV4 and BattleNetV5 support fixed mirrors, the six classic decks, and random decks from the 32- or 112-card pool. V5 offers stateless event pooling, an event LSTM, or recurrent frame memory and uses a training-only privileged value network.
 
 ## Start here
 
@@ -12,9 +12,13 @@ bash scripts/run.sh check-config --config configs/cr_classic6_v4_pfsp
 bash scripts/run.sh --config configs/cr_classic6_v4_pfsp --updates 2 --dry-run
 bash scripts/run.sh --config configs/cr_classic6_v4_pfsp
 bash scripts/run.sh --config configs/cr_xbow_v4_pfsp
+bash scripts/run.sh --config configs/cr_xbow_v5_stateless
+bash scripts/run.sh --config configs/cr_xbow_v5_event_lstm
+bash scripts/run.sh --config configs/cr_xbow_v5_frame_lstm
+bash scripts/run.sh check-config --config configs/exp_cr_xbow_v5_memory
 ```
 
-Both launch profiles have open-ended budgets. Add `--updates` or `--hours` for a bounded run and append `--resume` to continue a committed run. Profiles under `configs/` write to the matching path under root `data/`. Use an explicit new output folder and `--weights` to initialize training from a compatible policy.
+The launch profiles have open-ended budgets. Add `--updates` or `--hours` for a bounded run and append `--resume` to continue a committed run. Profiles under `configs/` write to the matching path under root `data/`. Use an explicit new output folder and `--weights` to initialize training from a compatible policy.
 
 ```bash
 bash scripts/run.sh match --config configs/cr_classic6_v4_pfsp \
