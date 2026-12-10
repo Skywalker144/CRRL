@@ -24,6 +24,7 @@ class Observation:
     public: ArrayFields
     private: ArrayFields
     privileged: ArrayFields | None = None
+    at_cap: np.ndarray | None = None
 
 
 class RolloutFrames(tuple):
@@ -143,6 +144,7 @@ class RolloutBatch:
     scores: np.ndarray | None = None
     margin_targets: np.ndarray | None = None
     frame_boundaries: dict[int, Tensor] | None = None
+    command_importance: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
