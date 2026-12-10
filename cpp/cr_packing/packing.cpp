@@ -134,6 +134,8 @@ PyObject* entities(PyObject*, PyObject* args) {
     return PyLong_FromLong(dropped);
 }
 
+// The Python packer supplies the same priority keys to both this sorter and
+// NumPy. Break equal keys by source row to match stable lexsort.
 PyObject* entity_order(PyObject*, PyObject* args) {
     PyObject *keys_arg, *counts_arg;
     if (!PyArg_ParseTuple(args, "OO", &keys_arg, &counts_arg)) return nullptr;
