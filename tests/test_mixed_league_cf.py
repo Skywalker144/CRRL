@@ -85,6 +85,22 @@ def test_dormant_features_preserve_existing_run_identity(tmp_path):
             Config.from_dict(payload)
 
 
+@pytest.mark.parametrize("mode", ["mixed_league", "pfsp"])
+def test_resume_validates_snapshot_retention_only_for_matchmaking(tmp_path, mode):
+    base, _ = load_profile("configs/cr_xbow_emagnet")
+    cfg = replace(base, selfplay=replace(base.selfplay, league_mode=mode),
+                  run=replace(base.run, max_snapshots=32)).validate()
+    write_json(tmp_path / "config.json", cfg.serializable())
+    write_json(tmp_path / "state.json", {"update": 7})
+    changed = replace(cfg, run=replace(cfg.run, max_snapshots=2))
+    assert saved_state(tmp_path, cfg)["update"] == 7
+    if mode == "mixed_league":
+        with pytest.raises(ValueError, match="Effective configuration differs"):
+            saved_state(tmp_path, changed)
+    else:
+        assert saved_state(tmp_path, changed)["update"] == 7
+
+
 def test_all_command_restoring_gradient_and_private_q_fit():
     p = 1e-6
     logits = torch.tensor([[np.log1p(-p), np.log(p), 12.]], dtype=torch.float64, requires_grad=True)
