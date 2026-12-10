@@ -134,6 +134,39 @@ PyObject* entities(PyObject*, PyObject* args) {
     return PyLong_FromLong(dropped);
 }
 
+PyObject* entity_order(PyObject*, PyObject* args) {
+    PyObject *keys_arg, *counts_arg;
+    if (!PyArg_ParseTuple(args, "OO", &keys_arg, &counts_arg)) return nullptr;
+    auto* keys = array(keys_arg, NPY_INT32, 3);
+    auto* counts = array(counts_arg, NPY_INT32, 1);
+    if (!keys || PyArray_STRIDE(keys, 2) != sizeof(int32_t))
+        return invalid("expected contiguous int32 public entity keys");
+    const auto batch = PyArray_DIM(keys, 0), capacity = PyArray_DIM(keys, 1), width = PyArray_DIM(keys, 2);
+    if (capacity < 1 || width < 1 || !shape(counts, {batch}))
+        return invalid("invalid public entity ordering layout");
+    for (npy_intp b = 0; b < batch; ++b) {
+        const auto n = at1<int32_t>(counts, b);
+        if (n < 0 || n > capacity) return invalid("invalid public entity count");
+    }
+    npy_intp dims[] = {batch, capacity};
+    auto* out = reinterpret_cast<Array*>(PyArray_SimpleNew(2, dims, NPY_INT32));
+    if (!out) return nullptr;
+    Py_BEGIN_ALLOW_THREADS
+    for (npy_intp b = 0; b < batch; ++b) {
+        auto* order = static_cast<int32_t*>(PyArray_GETPTR2(out, b, 0));
+        std::iota(order, order + capacity, 0);
+        std::sort(order, order + at1<int32_t>(counts, b), [&](int i, int j) {
+            const auto* x = static_cast<const int32_t*>(PyArray_GETPTR3(keys, b, i, 0));
+            const auto* y = static_cast<const int32_t*>(PyArray_GETPTR3(keys, b, j, 0));
+            for (npy_intp k = 0; k < width; ++k)
+                if (x[k] != y[k]) return x[k] < y[k];
+            return i < j;
+        });
+    }
+    Py_END_ALLOW_THREADS
+    return reinterpret_cast<PyObject*>(out);
+}
+
 PyObject* history(PyObject*, PyObject* args) {
     PyObject *ticks_arg, *counts_arg, *fields, *log_arg;
     int side, shown;
@@ -349,6 +382,7 @@ PyMethodDef methods[] = {
     {"masks", masks, METH_VARARGS, "Mirror and pack public placement masks."},
     {"unit_targets", unit_targets, METH_VARARGS, "Aggregate privileged unit strength and spatial labels."},
     {"entities", entities, METH_VARARGS, "Pack sorted public entity tokens and overflow."},
+    {"entity_order", entity_order, METH_VARARGS, "Sort V5 public entity keys."},
     {"history", history, METH_VARARGS, "Update visible events."},
     {"public_cycles", public_cycles, METH_VARARGS, "Read the four latest shown enemy cards."},
     {nullptr, nullptr, 0, nullptr}
