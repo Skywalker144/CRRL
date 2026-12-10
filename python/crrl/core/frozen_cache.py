@@ -66,11 +66,16 @@ class FrozenPolicyCache:
                     target[self.offset:end].copy_(value)
             self.offset = end
             return
-        for source, buffers in zip(logits, self.staging, strict=True):
-            for value, buffer in zip(source, buffers, strict=True):
-                buffer[:count].copy_(value, non_blocking=True)
-        self.event.record(torch.cuda.current_stream(self.device))
-        self.pending = count
+        # Recurrent replay writes all live seats at a frame, independently of
+        # the minibatch size that determines the staging capacity.
+        for start in range(0, count, self.minibatch):
+            self.flush()
+            stop = min(start + self.minibatch, count)
+            for source, buffers in zip(logits, self.staging, strict=True):
+                for value, buffer in zip(source, buffers, strict=True):
+                    buffer[:stop - start].copy_(value[start:stop], non_blocking=True)
+            self.event.record(torch.cuda.current_stream(self.device))
+            self.pending = stop - start
 
     def flush(self):
         if self.pending:
