@@ -307,6 +307,7 @@ class Catalog:
             self.entities[name] = v
         self.cards = {}
         self.unit_elixir = {}
+        self.public_unit_cost = {}
         self.boundary_snapped_cards = set()
         for name in self.audited_names:
             s = spells[name]
@@ -369,6 +370,11 @@ class Catalog:
                     effect_duration_ms=a.get("LifeDuration"),
                 )
             self.cards[name] = vals
+            if count:
+                for unit, _ in resolved:
+                    if unit in self.entities:
+                        cost = round(1000 * vals["cost"] / count)
+                        self.public_unit_cost[unit] = max(cost, self.public_unit_cost.get(unit, 0))
             if count and name in self.family:
                 for unit, _ in resolved:
                     if unit in self.entities:
@@ -380,6 +386,19 @@ class Catalog:
             (self.audited_names, FIELDS, SCALES.tolist(), self.hashes, self.cards, self.entities)
         )
         self.signature = digest((self.descriptor_signature, self.names, self.forbidden))
+        self.buffs = tables["character_buffs"]
+
+    def buff_matrix(self, names):
+        columns = ("SpeedMultiplier", "HitSpeedMultiplier", "SpawnSpeedMultiplier", "DamageMultiplier",
+                   "DamagePerSecond", "HealPerSecond", "DamageReduction", "HitFrequency", "Invisible")
+        scales = np.array([100, 100, 100, 100, 400, 400, 100, 1000, 1], np.float32)
+        matrix = np.zeros((len(names) + 1, len(columns) + 1), np.float32)
+        for index, name in enumerate(names, start=1):
+            if name in self.buffs:
+                row = self.buffs[name]
+                matrix[index, :-1] = np.array([row.get(key) or 0 for key in columns]) / scales
+                matrix[index, -1] = 1
+        return matrix.clip(-4, 4)
 
     def matrix(self, names, *, entity=False, public_effects=False):
         lookup = self.entities if entity else self.cards
