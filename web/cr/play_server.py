@@ -652,6 +652,7 @@ class Match:
             state.update(self.opponent_choices(), card_meta=self._card_meta, deck=list(arena.catalog.names),
                          deck_labels=DECK_LABELS, deck_choices=self.deck_choices)
         if perspective:
+            # This public estimate comes from the simulator for every opponent.
             state["ai"] = dict(
                 seat=self.ai, win_probability=self.win, win_history=self.win_history.copy(),
                 estimated_human_elixir=int(arena.get("enemy_elixir")[self.ai]) / 10000,
