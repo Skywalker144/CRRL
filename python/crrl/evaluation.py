@@ -19,6 +19,8 @@ from .games.cr.parallel import OpeningPlan, opening_plan
 from .games.base import MatchResult
 from .provenance import load, read_json, write_json
 
+MATCH_CACHE_VERSION = 8
+
 
 def load_entrant(adapter, entrant):
     if isinstance(entrant, str) and entrant.startswith("bot:"):
@@ -186,7 +188,8 @@ def match(adapter, left, right, *, pairs: int, seed: int, temperature: float = 1
                 if left_hash and right_hash:
                     reverse_cache = left_hash > right_hash
                     identity = dict(entrants=sorted((left_hash, right_hash)), runtime=adapter.evaluation_identity(),
-                                    pairs=pairs, seed=seed, temperature=temperature, opening=vars(opening), version=7)
+                                    pairs=pairs, seed=seed, temperature=temperature, opening=vars(opening),
+                                    version=MATCH_CACHE_VERSION)
                     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
                     cache_file = cache / f"{key}.json"
                     if cache_file.is_file():
