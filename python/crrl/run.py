@@ -45,18 +45,8 @@ def complete(state: dict, updates: int | None, hours: float | None) -> bool:
             or (hours is not None and state["elapsed"] >= hours * 3600))
 
 
-OBSERVATION_RUN_FIELDS = frozenset({
-    "device", "updates", "max_hours", "snapshot_every", "eval_every", "auto_plot", "max_snapshots",
-})
-
-
 def _training_config(payload: dict) -> dict:
-    payload = Config.from_dict(payload).serializable()
-    run_cfg = {k: v for k, v in payload.get("run", {}).items() if k not in OBSERVATION_RUN_FIELDS}
-    # crforge assigns each seeded game to a worker independently. Games, policy
-    # batch shapes and the learner's random streams are independent of pool size.
-    environment = {k: v for k, v in payload["environment"].items() if k != "threads"}
-    return {**payload, "run": run_cfg, "environment": environment}
+    return Config.from_dict(payload).training_config()
 
 
 def saved_state(output: Path, config: Config):
