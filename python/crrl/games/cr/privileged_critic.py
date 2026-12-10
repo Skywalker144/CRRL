@@ -9,7 +9,7 @@ from .arena import V5_SCALARS
 from .battlenet_v5 import V5Encoder
 
 
-VALUE_CONTRACT = 1
+VALUE_CONTRACT = 2
 SUPPORT_SIZE = 101
 SHAPE_BOUND = 3.5
 

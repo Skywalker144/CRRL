@@ -127,11 +127,10 @@ class V5Encoder(PublicFeatures, nn.Module):
         ent = z["ent"]
         valid = ent[..., -1] != 0
         cells = self.cells(ent[..., 3:5].float() / 1000)
-        pending = self.cells(z["pending_state"][..., :2].float() * self.board_shape)
         return {**z, "board_layout": (
             self.cell_segments((3 * cells + ent[..., 2].long().clamp(0, 2)).masked_fill(~valid, 3 * CELLS),
                                3 * CELLS),
-            self.cell_segments(pending.masked_fill(z["pending_card"] == 0, CELLS), CELLS),
+            self.cell_segments(z["pending_cell"].long(), CELLS),
             self.cell_segments(cells[:, :MAX_ENTITY_TOKENS].masked_fill(~valid[:, :MAX_ENTITY_TOKENS], CELLS),
                                CELLS),
         )}
@@ -205,7 +204,7 @@ class BattleNetV5(nn.Module):
         self.own = nn.Linear(emb + 8, width)
         self.enemy = nn.Linear(emb + 5, width)
         if self.frame_hidden is None:
-            self.event = nn.Sequential(nn.Linear(emb + 11, 64), nn.SiLU(), nn.Linear(64, width))
+            self.event = nn.Sequential(nn.Linear(emb + 12, 64), nn.SiLU(), nn.Linear(64, width))
             self.event_lstm = nn.LSTM(width, width, batch_first=True) if n.memory_mode == "event_lstm" else None
             self.history_norm = nn.LayerNorm(width)
             if self.event_lstm is not None:
@@ -267,9 +266,12 @@ class BattleNetV5(nn.Module):
         valid = order < count[:, None]
         flag = ((e[..., 4, None].long() >> self.encoder.event_bits) & 1).bool()
         xy = (2 * e[..., 2:4] / self.encoder.board_units - 1).masked_fill(~flag[..., 1, None], 0)
-        age = (tick[:, None] - e[..., 1]).clamp_min(0)
-        data = torch.cat((xy, (age / 6200)[..., None], (e[..., 1] / 6200)[..., None],
-                          (e[..., 5].clamp_min(0) / 6200)[..., None], e[..., 6:] / 8, flag), -1)
+        played = e[..., 1]
+        age = (tick[:, None] - played).clamp_min(0)
+        interval = F.pad(played.diff(dim=1).clamp(0, 620), (1, 0)).masked_fill(~valid, 0)
+        data = torch.cat((xy, (age / 6200)[..., None], (played / 6200)[..., None],
+                          (e[..., 5].clamp_min(0) / 6200)[..., None], e[..., 6:7] / 8,
+                          e[..., 7:8], flag, (interval / 620)[..., None]), -1)
         latent = self.event(torch.cat((self.encoder.embed(e[..., 0].long()), data), -1))
         if self.event_lstm is not None:
             with torch.autocast(e.device.type, enabled=False):
@@ -385,7 +387,7 @@ class BattleNetV5(nn.Module):
         uniform = mask.float() / mask.sum(-1, keepdim=True).clamp_min(1)
         flat = board.flatten(2)
         evidence = torch.cat((torch.cat((weights, uniform), 1) @ flat.transpose(1, 2)).chunk(2, 1), -1)
-        slot = self.slot(torch.cat((slots, evidence, energy), -1)).squeeze(-1).float()
+        slot = self.slot(torch.cat((slots, evidence, energy.detach()), -1)).squeeze(-1).float()
         conditional, timing = masked_spatial_statistics(slot, legal)
         weighted_evidence = (conditional.exp().masked_fill(~legal, 0)[..., None] * evidence).sum(1)
         slot_mean = (slots * legal[..., None]).sum(1) / n.clamp_min(1)

@@ -1,6 +1,7 @@
 """CR observations, public policies and graph-backed inference."""
 
 from hashlib import sha256
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -12,7 +13,7 @@ from ...core.action_space import (ActionTree, Head, categorical_entropy, categor
 from ...core.schedules import scale
 from ..base import MetricRatio, PolicyOutput, Prediction, RolloutFrames, frame_rows, to_device
 from .actor import Actor, actor_forward, sample_heads
-from .arena import DECISION_SECONDS, OBS_VERSION, V5_OBS_VERSION
+from .arena import DECISION_SECONDS, OBS_VERSION, V5_FEATURE_REVISION, V5_OBS_VERSION, _packing, packing_backend
 from .architectures import BattleNetV4
 from .battle import MAX_ENTITY_TOKENS, CommandCritic
 from .battlenet_v5 import BattleNetV5, V5Auxiliary
@@ -59,10 +60,12 @@ def arena_model_identity(arena, version=OBS_VERSION):
     if version == V5_OBS_VERSION:
         descriptors = descriptor_digest((descriptors, arena.catalog.public_unit_cost, arena.v.buff_names,
                                          arena.catalog.buff_matrix(arena.v.buff_names).tolist()))
-    return {"game": "cr", "obs": version, "data": arena.v.data_version,
-            "vocabulary": arena.v.vocabulary_hash, "content_sha": arena.v.content_sha,
-            "mask_version": arena.v.metadata["mask_version"],
-            "descriptors": descriptors}
+    identity = {"game": "cr", "obs": version, "data": arena.v.data_version,
+                "vocabulary": arena.v.vocabulary_hash, "content_sha": arena.v.content_sha,
+                "mask_version": arena.v.metadata["mask_version"], "descriptors": descriptors}
+    if version == V5_OBS_VERSION:
+        identity["features"] = V5_FEATURE_REVISION
+    return identity
 
 
 def arena_identity(arena, deck, pool, version=OBS_VERSION):
@@ -159,11 +162,22 @@ class Adapter:
                     for path in sorted((runtime.install / "lib").glob("*.jar"))}
             gpu = (torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else None)
             self.blueprint()
+            cr = Path(__file__).resolve().parent
+            package = cr.parents[1]
+            sources = [cr / f"{name}.py" for name in ("actor", "adapter", "arena", "architectures", "battle",
+                                                     "battlenet_v5", "parallel")]
+            sources += [package / "core/action_space.py", package / "evaluation.py", package / "games/base.py"]
+            implementation = {str(path.relative_to(package)): sha256(path.read_bytes()).hexdigest()
+                              for path in sources}
             self._evaluation_identity = dict(environment=self._identities[OBS_VERSION],
                                              views=[self._identities[v]["model"] for v in (OBS_VERSION, V5_OBS_VERSION)],
-                                             jars=jars, torch=str(torch.__version__),
+                                             implementation=implementation, jars=jars, torch=str(torch.__version__),
                                              device=str(self.device), gpu=gpu, bf16=self.config.train.bf16)
-        return self._evaluation_identity
+        backend = packing_backend()
+        if backend == "native" and not hasattr(self, "_native_packer_digest"):
+            self._native_packer_digest = sha256(Path(_packing.__file__).read_bytes()).hexdigest()
+        packer = dict(backend=backend, binary=self._native_packer_digest) if backend == "native" else dict(backend=backend)
+        return {**self._evaluation_identity, "packer": packer}
 
     def model(self, config=None):
         self.blueprint()
@@ -401,14 +415,15 @@ class Adapter:
             act_row = np.flatnonzero(active[t])
             if not len(act_row):
                 continue
-            pub = rollout.frames[t].public
+            frame = rollout.frames[t]
+            pub = frame.public
             cmd = actions[t, act_row, 0]
             pos = actions[t, act_row, 1]
             active_total += len(cmd)
             scalars = pub["scalars"][act_row]
             avail = (scalars[:, 1].astype(np.float32) - scalars[:, 2].astype(np.float32)) * 10.0
             elx8_total += int((avail >= 8.0).sum())
-            at_cap = avail >= 9.99
+            at_cap = frame.at_cap[act_row]
             cap_total += int(at_cap.sum())
             if cap_by_seat is not None:
                 cap_by_seat[act_row] += at_cap

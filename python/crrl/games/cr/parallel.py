@@ -5,9 +5,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..base import Observation, Transition
-from .arena import DECISION_SECONDS, HP, OBS_VERSION, V5_ENTITY, V5_OBS_VERSION, V5_TIMERS, Arena
+from .arena import DECISION_SECONDS, DECISION_TICKS, HP, OBS_VERSION, V5_ENTITY, V5_OBS_VERSION, V5_TIMERS, Arena, pending_cells
 from .catalog import CLASSIC_DECKS
 from .targets import LeagueTargets, V5Targets
+
+# LadderMatch starts draining on the tick after this elapsed tiebreak time.
+TIEBREAK_DRAIN_MS = 3250
 
 
 def deal_plan(catalog, deck, seeds, batch_seed):
@@ -152,6 +155,7 @@ class PrivilegedObservation:
                                        card_state(enemy("hand.cost"), enemy("hand.pending"), enemy_visible)),
                                       1).astype(np.float16),
             pending_card=pending_cards.astype(np.int16),
+            pending_cell=pending_cells(pending[..., :2], pending_cards),
             pending_state=(pending / np.array([18000, 32000, 20])).astype(np.float16),
             resources=resources.astype(np.float16),
         )
@@ -248,7 +252,7 @@ class ArenaSession:
         private = (critic_observation(self.arena)
                    if training and self.training and self.adapter.config.selfplay.cf_regret_weight else {})
         privileged = self.privileged.snapshot() if training and self.privileged is not None else None
-        return Observation(public, private, privileged)
+        return Observation(public, private, privileged, at_cap=self.arena.at_cap() if training else None)
 
     def observe_views(self, contracts):
         history = self.arena.history(self.arena.get("tick"))
@@ -262,7 +266,7 @@ class ArenaSession:
         cap_exposure = None
         if self.cap_duration is not None:
             # Use the integer bars before stepping, including reservations.
-            cap = arena.get("elixir") - arena.get("elixir_reserved") >= 99900
+            cap = arena.at_cap()
             playable = arena.v.masks[:, :, 1:2305].reshape(arena.b, 4, 576).any(axis=-1)
             selectable = (playable & (arena.get("hand_card") >= 0)).any(axis=-1)
             self.cap_duration, cap_exposure = cap_wait_step(
@@ -292,13 +296,20 @@ class ArenaSession:
     def record_terminal(self, done, live):
         arena = self.arena
         candidates = np.flatnonzero(live & np.isnan(self.predrain) & (arena.get("section_left_ms")[::2] <= 0))
-        entered = [g for g in candidates if 0 < arena.matches[g].getTiebreakMs() <= 3250]
-        if not entered and not done.any():
+        step_ms = DECISION_TICKS * arena.s.scales["ms_per_tick"]
+        before_drain = []
+        for g in candidates:
+            elapsed = arena.matches[g].getTiebreakMs()
+            if elapsed > TIEBREAK_DRAIN_MS:
+                raise RuntimeError("Missed the CR pre-drain tiebreak frame")
+            if elapsed > 0 and elapsed + step_ms > TIEBREAK_DRAIN_MS:
+                before_drain.append(g)
+        if not before_drain and not done.any():
             return
         hp = np.column_stack([arena.get(k) for k in HP[:3]]).reshape(arena.games, 2, 3)
         crowns = arena.get("crowns").reshape(arena.games, 2)
         margin = terminal_margin(hp, crowns, self.margin_scale)
-        self.predrain[entered] = margin[entered]
+        self.predrain[before_drain] = margin[before_drain]
         self.margin[done] = np.where(np.isnan(self.predrain[done]), margin[done], self.predrain[done])
         if done.any() and self.target_collector is not None:
             self.target_collector.record_terminal(arena, done)

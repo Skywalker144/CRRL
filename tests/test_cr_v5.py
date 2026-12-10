@@ -17,7 +17,7 @@ from crrl.evaluation import _cache_entrant, match
 from crrl.games.base import RolloutFrames
 from crrl.games.cr.actor import Actor, policy_step
 from crrl.games.cr.adapter import Adapter, observation_contract, tensors
-from crrl.games.cr.arena import V5_ENTITY, V5_TIMERS, v5_elixir_rate
+from crrl.games.cr.arena import HP, V5_ENTITY, V5_OBS_VERSION, V5_TIMERS, v5_elixir_rate
 from crrl.games.cr.battlenet_v5 import masked_spatial_statistics, rotate_2d
 from crrl.games.cr.parallel import terminal_margin
 from crrl.games.cr.privileged_critic import paired_values, two_hot
@@ -73,6 +73,21 @@ def test_policy_cache_fingerprints_entire_checkpoint(tmp_path):
         assert a != b and stream.tell() == 0
 
 
+@pytest.mark.native_cr
+def test_evaluation_identity_names_the_resolved_packer(monkeypatch):
+    adapter = Adapter(config(run=Run(device="cpu")), "cpu")
+    monkeypatch.setenv("CRRL_CR_PACKER", "auto")
+    automatic = adapter.evaluation_identity()
+    monkeypatch.setenv("CRRL_CR_PACKER", "native")
+    assert adapter.evaluation_identity() == automatic
+    monkeypatch.setenv("CRRL_CR_PACKER", "numpy")
+    reference = adapter.evaluation_identity()
+    assert len(automatic["packer"]["binary"]) == 64
+    assert reference["packer"] == {"backend": "numpy"}
+    assert reference["implementation"] == automatic["implementation"]
+    assert "games/cr/battlenet_v5.py" in reference["implementation"]
+
+
 def test_two_hot_terminal_margin_and_vtrace():
     support = torch.linspace(-1, 1, 101)
     values = torch.tensor([-1., -.61, -.01, 0., .31, 1.])
@@ -126,6 +141,58 @@ def test_spatial_energy_uses_legal_support_and_rope_content():
 
 
 @pytest.mark.native_cr
+def test_v5_command_losses_isolate_placement_parameters():
+    cfg = config(run=Run(device="cpu"))
+    adapter = Adapter(cfg, "cpu")
+    with closing(adapter.session(1, 78)) as session:
+        for _ in range(32):
+            session.step(np.zeros((2, 2), np.int64))
+        obs = tensors(session.observe().public, "cpu")
+    net = adapter.model()
+    with torch.no_grad():
+        net.slot[-1].weight.fill_(.1)
+        net.wait[-1].weight.fill_(.1)
+    placement = tuple(net.place_grid.parameters()) + tuple(net.place_slot.parameters())
+    cmd, pos, _, legal = net(obs)
+    assert legal.any(-1).sum(-1).max() >= 2
+    # Exercise WAIT and play gradients after the coupling has nonzero weights.
+    for loss in (cmd[:, 0].sum(), cmd[:, 1:].masked_fill(~legal.any(-1), 0).sum()):
+        net.zero_grad(set_to_none=True)
+        loss.backward(retain_graph=True)
+        assert net.slot[-1].weight.grad.abs().any()
+        assert all(p.grad is None or not p.grad.count_nonzero() for p in placement)
+    net.zero_grad(set_to_none=True)
+    row, slot = (legal.sum(-1) > 1).nonzero()[0]
+    cell = legal[row, slot].nonzero()[0, 0]
+    pos[row, slot, cell].backward()
+    assert net.place_grid.weight.grad.abs().any() and net.place_slot.weight.grad.abs().any()
+
+
+@pytest.mark.native_cr
+@pytest.mark.parametrize("mode", ("stateless", "event_lstm"))
+def test_v5_event_encoder_reads_side_and_adjacent_tick_intervals(mode):
+    adapter = Adapter(config(mode, run=Run(device="cpu")), "cpu")
+    net = adapter.model()
+    events = torch.zeros((2, 1, 64, 8), dtype=torch.int16)
+    events[0, 0, :3, 1] = torch.tensor([100, 131, 900])
+    events[0, 0, :3, 7] = torch.tensor([0, 1, 0])
+    observed = []
+    with torch.no_grad():
+        hook = net.event.register_forward_pre_hook(lambda _, args: observed.append(args[0]))
+        try:
+            summary, _, valid, _ = net.encode_events(dict(events=events, count=torch.tensor([[3], [0]])),
+                                                      torch.tensor([1000., 1000.]))
+        finally:
+            hook.remove()
+    inputs = observed[0][..., net.encoder.embed_dim:]
+    torch.testing.assert_close(inputs[0, :3, 6], torch.tensor([0., 1., 0.]))
+    torch.testing.assert_close(inputs[0, :3, -1], torch.tensor([0., .05, 1.]))
+    assert not inputs[0, 3:, -1].count_nonzero()
+    assert not inputs[1, :, -1].count_nonzero()
+    assert valid.sum().item() == 3 and not summary[1].count_nonzero()
+
+
+@pytest.mark.native_cr
 def test_v5_native_numpy_public_packet_and_private_geometry():
     cfg = config(run=Run(device="cpu"))
     adapter = Adapter(cfg, "cpu")
@@ -138,8 +205,10 @@ def test_v5_native_numpy_public_packet_and_private_geometry():
         raw[..., 3] = np.arange(103)
         raw[:, -1, :2] = [-1, 2]
         raw[:, -1, len(V5_ENTITY) + 2] = 65000
-        raw[:, 1, 1] = 4
+        raw[:, 1, 1] = arena.s.kinds["projectile"]
         raw[:, 2, 9] = arena.s.flags["building"]
+        raw[:, 3, 7:9] = (50, 700)
+        raw[:, 4, 1] = arena.s.kinds["area"]
         counts = np.array([103, 98], np.int32)
         target = np.zeros(raw.shape[:2], bool)
         assert arena.native_packing
@@ -149,7 +218,11 @@ def test_v5_native_numpy_public_packet_and_private_geometry():
         np.testing.assert_array_equal(nrows, prows)
         for key in native:
             np.testing.assert_array_equal(native[key], python[key])
-        np.testing.assert_array_equal(nrows[0, :3], [102, 2, 1])
+        np.testing.assert_array_equal(nrows[0, :3], [102, 3, 2])
+        assert 1 not in nrows[0]
+        short_counts = np.array([6, 6], np.int32)
+        _, small = arena.pack_v5(raw[:, :6], short_counts, target[:, :6], entity_rows=True)
+        assert list(small[0, :6]).index(4) < list(small[0, :6]).index(1)
         assert native["ent"][0, 0, 0] == 0 and native["ent"][0, 0, -1] == 1
         assert native["timers"][0, 0, 2] == 65000
         assert native["overflow"][0].sum() == 7
@@ -184,6 +257,105 @@ def test_v5_native_numpy_public_packet_and_private_geometry():
             short = compact.forward_policy(net, small)
         torch.testing.assert_close(short.cmd, full.cmd)
         torch.testing.assert_close(short.heads[0].logits, full.heads[0].logits)
+
+
+@pytest.mark.native_cr
+def test_v5_pending_tesla_cells_match_deployed_entities_in_both_views():
+    adapter = Adapter(config(run=Run(device="cpu")), "cpu")
+    with closing(adapter.session(4, 3, training=True)) as session:
+        arena = session.arena
+        arena.flips.fill(False)
+        tesla = arena.v.card_id("Tesla")
+        for _ in range(100):
+            mask = arena.v.masks[:, :, 1:2305].reshape(arena.b, 4, 32, 18)
+            chosen = np.argwhere((arena.get("hand_card") == tesla) & mask[:, :, 10, 8])
+            if set(chosen[:, 0] % 2) == {0, 1}:
+                break
+            arena.advance(np.zeros(arena.b, dtype=np.int64))
+        else:
+            pytest.fail("No playable Tesla in both physical seats")
+        seats, slots = chosen.T
+        actions = np.zeros(arena.b, np.int64)
+        actions[seats] = 1 + slots * 576 + 10 * 18 + 8
+        arena.advance(actions)
+        assert 8000 in arena.get("pending_x")[arena.get("pending_card") == tesla]
+        own = arena.get("pending_card").shape[1]
+        placements = []
+        for flip in (False, True):
+            arena.flips.fill(flip)
+            public = arena.observe(V5_OBS_VERSION)
+            private = session.privileged.snapshot()
+            for seat in seats:
+                public_cells = public["pending_cell"][seat, public["pending_card"][seat] == tesla + 1]
+                for viewer, sl in ((seat, slice(None, own)), (seat ^ 1, slice(own, None))):
+                    cards = private["pending_card"][viewer, sl]
+                    cells = private["pending_cell"][viewer, sl][cards == tesla + 1]
+                    assert cells.size == 1
+                    if viewer == seat:
+                        np.testing.assert_array_equal(public_cells, cells)
+                        x, y = (9, 10) if seat % 2 == 0 else (8, 11)
+                        assert cells.item() == y * 18 + (18 - x if flip else x)
+                    placements.append((flip, int(viewer), int(viewer != seat), cells.item()))
+        ended = {}
+        for _ in range(8):
+            arena.advance(np.zeros(arena.b, np.int64))
+            for flip in (False, True):
+                arena.flips.fill(flip)
+                private = session.privileged.snapshot()
+                public = arena.observe(V5_OBS_VERSION)
+                for _, viewer, side, _ in (p for p in placements if p[0] == flip):
+                    for is_private, obs in enumerate((public, private) if side == 0 else (None, private)):
+                        if obs is None:
+                            continue
+                        rows = obs["ent"][viewer]
+                        xy = rows[(rows[:, 0] == tesla + 1) & (rows[:, 2] == side), 3:5]
+                        if xy.size:
+                            ended[(flip, viewer, side, is_private)] = (xy[0, 1] // 1000) * 18 + xy[0, 0] // 1000
+        for flip, viewer, side, cell in placements:
+            assert ended.get((flip, viewer, side, 1)) == cell
+            if side == 0:
+                assert ended.get((flip, viewer, side, 0)) == cell
+
+
+@pytest.mark.native_cr
+def test_v5_tiebreak_margin_latches_immediately_before_native_drain():
+    adapter = Adapter(config(run=Run(device="cpu")), "cpu")
+    with closing(adapter.session(1, 0, training=True)) as session:
+        arena = session.arena
+        arena.flips.fill(False)
+        referee = arena.matches[0]
+        fireball = arena.v.card_id("Fireball")
+        slot = np.flatnonzero(arena.get("hand_card")[0] == fireball).item()
+        cell = 25 * 18 + 3
+        played = False
+        snapshots = []
+        for _ in range(adapter.max_steps):
+            commands = np.zeros((2, 2), dtype=np.int64)
+            if not played and arena.v.masks[0, 0, 1 + slot * 576 + cell]:
+                commands[0] = (slot + 1, cell)
+                played = True
+            result = session.step(commands)
+            elapsed = referee.getTiebreakMs()
+            if elapsed:
+                hp = np.column_stack([arena.get(k) for k in HP[:3]])
+                snapshots.append((elapsed, hp, float(session.predrain[0])))
+            if result.done[0]:
+                break
+        else:
+            pytest.fail("Native tiebreak did not terminate")
+        assert played and result.score[0] == 1
+        first_drain = next(i for i, (_, hp, _) in enumerate(snapshots)
+                           if not np.array_equal(hp, snapshots[0][1]))
+        before, drained = snapshots[first_drain - 1:first_drain + 1]
+        assert before[0] == 3200 and drained[0] == 3450
+        assert all(np.isnan(margin) for _, _, margin in snapshots[:first_drain - 1])
+        expected = (before[1][0].min() - before[1][1].min()) / session.margin_scale[0] / 7
+        assert expected > 0 and before[2] == pytest.approx(expected)
+        assert session.margin[0] == pytest.approx(expected)
+        # The post-drain tower target uses the actual terminal state with a crown.
+        terminal = session.target_collector.terminal
+        assert terminal[0, 6] == 1 and terminal[1, 6] == -1
+        assert (terminal[:, :6] == 0).any()
 
 
 def test_tower_targets_use_each_episodes_terminal_snapshot():

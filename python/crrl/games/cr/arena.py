@@ -53,11 +53,30 @@ BASE = (
 OBS_VERSION = 4
 GAME_SCALARS = len(BASE) + len(HP) + 1
 V5_OBS_VERSION = 5
+V5_FEATURE_REVISION = 2
 V5_EVENTS = 64
 V5_DYNAMIC = ("speed_percent", "hit_speed_percent", "buff_count", "buff_0", "buff_1", "buff_2")
 V5_TIMERS = ("deploy_ms", "attack_ms", "time_left_ms", "load_ms", "buff_ms_0", "buff_ms_1", "buff_ms_2")
 V5_ENTITY = ENTITY + V5_DYNAMIC
 V5_SCALARS = len(BASE) - 1 + len(HP) + 2
+CAP_ELIXIR = 99900
+
+
+def packing_backend():
+    backend = os.environ.get("CRRL_CR_PACKER", "auto")
+    if backend not in ("auto", "numpy", "native"):
+        raise ValueError(f"unknown observation packer {backend}")
+    if _packing is not None and backend != "numpy":
+        return "native"
+    if backend == "native":
+        raise RuntimeError("native packer unavailable; build the C++ extension")
+    return "numpy"
+
+
+def pending_cells(xy, card):
+    x = (xy[..., 0] // 1000).clip(0, 17)
+    y = (xy[..., 1] // 1000).clip(0, 31)
+    return np.where(card > 0, 18 * y + x, 32 * 18).astype(np.int16)
 
 
 def v5_elixir_rate(full_bar_ms):
@@ -135,12 +154,7 @@ class Arena:
         self.audited_ids = np.array(sorted(self.v.card_id(name) + 1 for name in catalog.audited_names))
         self.log = np.zeros((self.b, 2, MAX_EVENTS, len(EVENT)), np.int16)
 
-        backend = os.environ.get("CRRL_CR_PACKER", "auto")
-        if backend not in ("auto", "numpy", "native"):
-            raise ValueError(f"unknown observation packer {backend}")
-        self.native_packing = _packing is not None and backend != "numpy"
-        if backend == "native" and not self.native_packing:
-            raise RuntimeError("native packer unavailable; build the C++ extension")
+        self.native_packing = packing_backend() == "native"
         self.entity_columns = np.asarray(self.indices, dtype=np.intp)
         self.v5_columns = np.asarray([self.s.entity[k] for k in V5_ENTITY + V5_TIMERS], dtype=np.intp)
         self.v5_cost = np.array([0, *(catalog.public_unit_cost.get(n, 0) for n in self.v.vocabulary)], np.int32)
@@ -210,6 +224,9 @@ class Arena:
 
     def available_elixir(self):
         return (self.get("elixir") - self.get("elixir_reserved")) / 10000.0
+
+    def at_cap(self):
+        return self.get("elixir") - self.get("elixir_reserved") >= CAP_ELIXIR
 
     def tower_hp(self):
         return np.column_stack(
@@ -304,17 +321,18 @@ class Arena:
         hp = self.tower_hp()
         pending = np.stack([self.get("pending_" + k) for k in ("card", "x", "y", "ticks")], axis=-1)
         pending[pending[:, :, 0] < 0] = [-1, 0, 0, 0]
-        pending = pending.astype(np.float32)
-        pending[:, :, 0] += 1
-        pending_card = pending[..., 0].astype(np.int16)
-        pending = pending[..., 1:] / np.array([18000, 32000, 20], dtype=np.float32)
+        pending_card = (pending[..., 0] + 1).astype(np.int16)
+        pending = pending[..., 1:]
+        pending_scale = np.array([18000, 32000, 20], np.float32)
+        pending_state = pending.astype(np.float32) / pending_scale
         flipped = np.flatnonzero(self.flips)
         if len(flipped):
             events = events.copy()
             # Swap the two HP/max-HP ratios together for both players.
             hp[flipped] = hp[flipped][:, [0, 2, 1, 3, 5, 4]]
             present = pending_card[flipped] > 0
-            pending[flipped, :, 0] = np.where(present, 1 - pending[flipped, :, 0], 0)
+            pending[flipped, :, 0] = np.where(present, 18000 - pending[flipped, :, 0], 0)
+            pending_state[flipped, :, 0] = np.where(present, 1 - pending_state[flipped, :, 0], 0)
             x = events[flipped, :, :, 2]
             events[flipped, :, :, 2] = np.where((events[flipped, :, :, 4] & 2) != 0, 18000 - x, x)
         # The opposing bar is crforge's estimate from visible plays and the clock.
@@ -367,13 +385,14 @@ class Arena:
             events=events,
             count=count.astype(np.int16),
             pending_card=pending_card,
-            pending_state=pending.astype(np.float16),
+            pending_state=pending_state.astype(np.float16),
             scalars=scalars.astype(np.float16),
             mask=packed.reshape(self.b, -1),
         )
         observation.update(cards)
         if version == V5_OBS_VERSION:
             observation.update(v5)
+            observation["pending_cell"] = pending_cells(pending[..., :2], pending_card)
             observation["tick"] = tick.astype(np.int16)
             if include_events:
                 observation["events"], observation["count"] = self.recent_v5(events, count)
@@ -409,19 +428,18 @@ class Arena:
         data[..., 11:13] = np.where(target[..., None], data[..., 11:13], 0)
         aim = (data[..., 1] == self.s.kinds["projectile"]) & (data[..., 16] != -1)
         data[..., 16:18] = np.where(aim[..., None], data[..., 16:18], -1)
-        kind, hp, maximum = (data[..., V5_ENTITY.index(k)] for k in ("kind", "hp", "max_hp"))
+        kind, maximum = (data[..., V5_ENTITY.index(k)] for k in ("kind", "max_hp"))
         cost = self.v5_cost[data[..., 0] + 1]
-        health = np.maximum(np.where(hp >= 0, hp, maximum), 0)
         flags = data[..., V5_ENTITY.index("flags")]
+        troop = kind == self.s.kinds["character"]
+        building = (kind == self.s.kinds.get("building", -1)) | (troop & ((flags & self.s.flags["building"]) != 0))
         priority = np.select(
-            (kind == self.s.kinds["tower"],
-             (kind == self.s.kinds["character"]) & (((flags & self.s.flags["building"]) != 0)
-                                                   | (cost >= 3000) | (health >= 700)),
-             (kind == self.s.kinds["projectile"]) | (kind == self.s.kinds["area"]),
-             kind == self.s.kinds["character"]),
+            (kind == self.s.kinds["tower"], building | (troop & ((cost >= 3000) | (maximum >= 700))),
+             troop | (kind == self.s.kinds["area"]),
+             kind == self.s.kinds["projectile"]),
             (0, 1, 2, 3), default=4,
         )
-        keys = np.concatenate((priority[..., None], -cost[..., None], -health[..., None],
+        keys = np.concatenate((priority[..., None], -cost[..., None], -maximum.clip(min=0)[..., None],
                                data, target[..., None]), axis=-1, dtype=np.int32)
         if self.native_packing:
             order = _packing.entity_order(np.ascontiguousarray(keys), counts)
