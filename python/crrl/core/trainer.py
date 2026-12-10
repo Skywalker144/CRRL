@@ -501,6 +501,7 @@ class Trainer:
         win_rewards = np.stack(scores)
         old_logp = np.stack(terms)
         behavior_logp = np.stack(behavior_terms) if vtrace else None
+        correction = None
         if vtrace:
             # A simultaneous transition depends on both seats' actions.
             # Both target actors use unit temperature, including frozen seats.
@@ -512,17 +513,9 @@ class Trainer:
                               rho_bar=train.vtrace_rho_bar, c_bar=train.vtrace_c_bar)
 
         def estimates(values, rewards, gamma=1.0, *, policy_lam=train.lambda_a, target_lam=train.lambda_v):
-            if vtrace:
-                targets, advantage = returns.vtrace_returns(values, rewards, ends, lam=train.lambda_v, gamma=gamma,
-                                                            **correction)
-                if not privileged:
-                    return targets, advantage
-            else:
-                targets = returns.lambda_returns(values, rewards, ends, target_lam, gamma=gamma)
-                advantage = (targets - values[:-1] if target_lam is policy_lam
-                             else returns.gae(values, rewards, ends, policy_lam, gamma=gamma))
-            return targets, (returns.normalize(advantage, choice_active, floor=adv_floor)
-                             if choice_active.any() else np.zeros_like(advantage))
+            return returns.policy_estimates(values, rewards, ends, choice_active, policy_lam=policy_lam,
+                                            target_lam=target_lam, gamma=gamma, floor=adv_floor,
+                                            correction=correction)
 
         policy_lam = train.lambda_a
         if train.event_lambdas and not vtrace:
@@ -580,6 +573,7 @@ class Trainer:
                 following = np.concatenate((targets[1:], value[-1:]))
                 bootstrap = (1 - train.lambda_v) * value[1:] + train.lambda_v * following
                 rollout.command_targets = (win_rewards + (~ends) * bootstrap).astype(np.float32)
+                rollout.command_importance = returns.command_importance(old_logp, behavior_logp)
         return rollout, auxiliary
 
     def value_bootstrap(self, frames, live):
@@ -771,8 +765,11 @@ class Trainer:
                     q = adapter.training_critic(self.critic, private, pred).sigmoid()
                     anchor_value = (pred.value.sigmoid() if self.privileged_critic is None
                                     else data(rollout.values[:-1]))
+                    importance = (data(rollout.command_importance)
+                                  if rollout.command_importance is not None else None)
                     q_loss = regularizers.command_value_loss(q, current.legal, actions[:, 0],
-                                                             data(rollout.command_targets), anchor_value)
+                                                             data(rollout.command_targets), anchor_value,
+                                                             importance=importance)
                     cf_loss = regularizers.counterfactual_regret(current, q, cfg.beta_neurd, mask=choice_w)
                 if (self.privileged_critic is None and rollout.shape_targets is not None
                         and (shape_w > 0 or train.shape_decay_updates == 0)):
