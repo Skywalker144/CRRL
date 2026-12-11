@@ -59,7 +59,7 @@ class PrivilegedCritic(nn.Module):
 
     def forward(self, z, public):
         scalars = public["scalars"][..., :V5_SCALARS].float()
-        _, board, valid, xy, _ = self.encoder.encode_board(z, scalars[:, 9:15])
+        _, board, valid, xy, _ = self.encoder.encode_board(z, scalars[:, 9:15], decode_units=False)
         card_id = z["cards"].long()
         cards = self.card(torch.cat((self.encoder.embed(card_id), z["card_state"].float()), -1))
         pending_id = z["pending_card"].long()
