@@ -11,11 +11,11 @@ from ...config import CR_SLOT_KL_INITIAL, Config
 from ...core.action_space import (ActionTree, Head, categorical_entropy, categorical_kl, chosen,
                                   logsumexp, row, weighted)
 from ...core.schedules import scale
-from ..base import MetricRatio, PolicyOutput, Prediction, RolloutFrames, frame_rows, to_device
+from ..base import MetricRatio, PolicyOutput, Prediction, frame_rows, to_device
 from .actor import Actor, actor_forward, sample_heads
 from .arena import DECISION_SECONDS, OBS_VERSION, V5_FEATURE_REVISION, V5_OBS_VERSION, _packing, packing_backend
 from .architectures import BattleNetV4
-from .battle import MAX_ENTITY_TOKENS, CommandCritic
+from .battle import CommandCritic
 from .battlenet_v5 import BattleNetV5, V5Auxiliary
 from .catalog import CLASSIC6, CLASSIC_DECKS, FIELDS, Catalog, digest as descriptor_digest, pool_names
 from .parallel import ArenaSession
@@ -346,17 +346,11 @@ class Adapter:
         return self.distribution(cmd, pos, mask, normalized=True)
 
     def rows(self, frames, times, seats, device):
-        prepare = width = None
-        if self.config.train.compact_learner_entities:
-            if observation_version(self.config) == OBS_VERSION:
-                prepare = ("ent", compact_entities)
-            else:
-                if not isinstance(frames, RolloutFrames):
-                    frames = RolloutFrames(frames)
-                used = np.flatnonzero(frames.columns[0]["ent"][times, seats, :, -1].any(axis=0))
-                width = max(MAX_ENTITY_TOKENS, (int(used[-1]) // 8 + 1) * 8) if len(used) else MAX_ENTITY_TOKENS
+        compact = self.config.train.compact_learner_entities
+        v5 = observation_version(self.config) == V5_OBS_VERSION
+        prepare = ("ent", compact_entities) if compact and not v5 else None
         return frame_rows(frames, times, seats, device, padded=("events", 2), prepare_field=prepare,
-                          entity_width=width)
+                          compact=compact and v5)
 
     @staticmethod
     def idle(actions):
