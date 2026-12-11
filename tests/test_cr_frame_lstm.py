@@ -40,7 +40,8 @@ def test_frame_config_and_four_arm_plan(tmp_path):
     arms = [Config.from_dict(arm["config"]) for arm in plan["arms"]]
     baseline, recurrent = next(x for x in arms if x.network.arch == "battlenet_v4"), next(
         x for x in arms if x.network.memory_mode == "frame_lstm")
-    assert baseline.environment == recurrent.environment
+    # Sampler concurrency is a runtime setting, outside the deal and run identity.
+    assert baseline.environment == replace(recurrent.environment, threads=baseline.environment.threads)
     assert recurrent.train.minibatch == baseline.train.minibatch
     assert recurrent.train.minibatch % recurrent.train.recurrent_chunk_len == 0
     assert Config.from_dict(recurrent.serializable()) == recurrent
@@ -192,13 +193,16 @@ def test_frozen_replay_cache_and_boundary_fallback(tmp_path, monkeypatch):
 @pytest.mark.native_cr
 def test_frame_ripo_vtrace_emagnet_burn_in_and_resume(tmp_path):
     base = settings()
-    cfg = replace(base, train=replace(base.train, behavior_temperature=1.15, recurrent_burn_in=3, epochs=2),
+    cfg = replace(base, train=replace(base.train, behavior_temperature=1.15, recurrent_burn_in=3, epochs=2,
+                                      compact_learner_entities=True, cap_wait_mode="log_play",
+                                      cap_wait_cost_per_second=.00012),
                   selfplay=replace(base.selfplay, surrogate="ripo", magnet_mode="emagnet_rev", magnet_alpha=.02))
     assert run(cfg, tmp_path, 1, None) == 0
     first = read_json(tmp_path/"state.json")
     expected = first["last_metric"]
     assert expected["frame_refreshes"] == 1 and expected["frame_cache_logits"]
     assert math.isfinite(expected["emagnet_kl"]) and expected["critic_sgd_steps"] > 0
+    assert math.isfinite(expected["cap_wait_loss"])
     assert run(cfg, tmp_path, 2, None, resume=True) == 0
     second = read_json(tmp_path/"state.json")
     state = load(tmp_path/second["checkpoint"])
