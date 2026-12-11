@@ -12,6 +12,16 @@ def cap_wait_penalty(log_wait: Tensor, exposure: Tensor, cost_per_second: float)
     return (cost_per_second / 0.25) * exposure * log_wait.exp()
 
 
+def cap_wait_log_play_penalty(tree: ActionTree, exposure: Tensor, cost_per_second: float) -> Tensor:
+    """Penalize the marginal play probability once the cap timer has elapsed."""
+    legal = tree.legal[..., 1:]
+    paid = legal.any(dim=-1) & (exposure > 0)
+    play = tree.cmd[..., 1:].masked_fill(~legal, -torch.inf)
+    # Empty rows need finite inputs to logsumexp even when their output is masked.
+    log_play = play.masked_fill(~paid[..., None], 0).logsumexp(dim=-1).masked_fill(~paid, 0)
+    return -(cost_per_second / 0.25) * exposure * log_play
+
+
 def counterfactual_regret(tree: ActionTree, q: Tensor, beta: float, *, mask: Tensor | None = None) -> Tensor:
     """Positive all-command regret on [learner decisions, commands]."""
     logs = tree.cmd.masked_fill(~tree.legal, 0)
