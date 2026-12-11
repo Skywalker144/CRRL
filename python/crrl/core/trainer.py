@@ -584,7 +584,7 @@ class Trainer:
         for offset in range(0, len(times), size):
             batch = slice(offset, offset + size)
             index = times[batch], seats[batch]
-            z, public = frames.value_rows(index, self.device)
+            z, public = frames.value_rows(index, self.device, compact=self.config.train.compact_learner_entities)
             for dest, estimate in zip(values, model.expected(self.adapter.value_prediction(model, z, public)), strict=True):
                 dest[index] = estimate.cpu().numpy()
         if any(not np.isfinite(x[live]).all() for x in values):
@@ -602,7 +602,7 @@ class Trainer:
             for offset in range(0, len(times), train.critic_minibatch):
                 ids = order[offset:offset + train.critic_minibatch]
                 index = times[ids], seats[ids]
-                private, public = rollout.frames.value_rows(index, self.device)
+                private, public = rollout.frames.value_rows(index, self.device, compact=train.compact_learner_entities)
                 logits = self.adapter.value_prediction(model, private, public)
                 losses = model.losses(logits, *(to_device(target[index], self.device)
                                                   for target in (rollout.targets, rollout.margin_targets,
@@ -787,8 +787,11 @@ class Trainer:
                         else policy_loss + train.value_weight * value_loss + magnet_loss)
                 cap_loss = None
                 if rollout.cap_wait_exposure is not None:
-                    penalty = regularizers.cap_wait_penalty(current.cmd[..., 0], data(rollout.cap_wait_exposure),
-                                                            train.cap_wait_cost_per_second)
+                    exposure = data(rollout.cap_wait_exposure)
+                    if train.cap_wait_mode == "log_play":
+                        penalty = regularizers.cap_wait_log_play_penalty(current, exposure, train.cap_wait_cost_per_second)
+                    else:
+                        penalty = regularizers.cap_wait_penalty(current.cmd[..., 0], exposure, train.cap_wait_cost_per_second)
                     cap_loss = mean_choice(penalty)
                     loss = loss + cap_loss
                 if train.anchor_beta > 0:
