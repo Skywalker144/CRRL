@@ -398,8 +398,11 @@ def v5_auxiliary(prediction, targets, index, device, candidate_ids, active_cards
     spatial_loss = reduce("aux_spatial_loss", spatial_error, get("aux_future_spatial_valid"))
     distill = reduce("aux_distill_loss",
                      F.binary_cross_entropy_with_logits(value, get("aux_privileged_win"), reduction="none"))
-    entity_targets = get("aux_future_entity").float()
-    entity_valid = get("aux_future_entity_valid")
+    # Packed entity labels are aligned by token index. Trimming drops only
+    # columns whose supervision mask is already false for this batch.
+    entity_index = (*index, slice(entity.shape[1]))
+    entity_targets = to_device(targets["aux_future_entity"][entity_index], device).float()
+    entity_valid = to_device(targets["aux_future_entity_valid"][entity_index], device)
     life = F.binary_cross_entropy_with_logits(entity[..., 0], entity_targets[..., 0], reduction="none")
     health = F.smooth_l1_loss(entity[..., 1].sigmoid(), entity_targets[..., 1], beta=.1, reduction="none")
     displacement = F.smooth_l1_loss(entity[..., 2:].tanh(), entity_targets[..., 2:], beta=.1, reduction="none")
