@@ -12,18 +12,21 @@ from crrl import ROOT
 from crrl.autoelo import run_autoelo
 from crrl.config import Config, Environment, Network, Run, SelfPlay, Train
 from crrl.core import returns
+from crrl.core.action_space import ActionTree
+from crrl.core.regularizers import cap_wait_log_play_penalty
 from crrl.core.trainer import Trainer
 from crrl.evaluation import _cache_entrant, match
-from crrl.games.base import RolloutFrames
+from crrl.games.base import RolloutFrames, entity_width
 from crrl.games.cr.actor import Actor, policy_step
 from crrl.games.cr.adapter import Adapter, observation_contract, tensors
 from crrl.games.cr.arena import HP, V5_ENTITY, V5_OBS_VERSION, V5_TIMERS, v5_elixir_rate
+from crrl.games.cr.battle import command_logs
 from crrl.games.cr.battlenet_v5 import masked_spatial_statistics, rotate_2d
 from crrl.games.cr.parallel import terminal_margin
 from crrl.games.cr.privileged_critic import paired_values, two_hot
 from crrl.games.cr.targets import V5Targets
 from crrl.provenance import load, read_json, save, write_json
-from crrl.run import run
+from crrl.run import run, saved_state
 
 
 def config(mode="stateless", **changes):
@@ -58,6 +61,51 @@ def test_v5_config_and_legacy_signature():
     del data["train"]["critic_epochs"]
     with pytest.raises(ValueError, match="Invalid fields in train"):
         Config.from_dict(data)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_log_play_cost_is_stable_and_only_changes_the_marginal_at_fixed_gate(dtype):
+    z = torch.tensor([-20., 0., 20., 60., 20., 20.], dtype=dtype, requires_grad=True)
+    slots = torch.tensor([[1., -4., .25, 5.]], dtype=z.dtype).repeat(len(z), 1).requires_grad_()
+    play = torch.tensor([[True, False, True, True]]).repeat(len(z), 1)
+    play[-2] = False
+    exposure = torch.tensor([.25, .125, .25, .25, .25, 0.], dtype=z.dtype)
+    for floor in (0., .02):
+        cmd = command_logs(z[:, None], slots, play, play.sum(-1, keepdim=True), .5, z.new_tensor(floor))
+        tree = ActionTree(cmd, torch.nn.functional.pad(play, (1, 0), value=True))
+        loss = cap_wait_log_play_penalty(tree, exposure, .001)
+        scale = exposure / .25 * .001
+        expected = (scale * torch.nn.functional.softplus(z)).masked_fill(~play.any(-1), 0)
+        torch.testing.assert_close(loss, expected, rtol=2e-6, atol=1e-9)
+        gate_grad, slot_grad = torch.autograd.grad(loss.sum(), (z, slots))
+        torch.testing.assert_close(gate_grad, (scale * z.sigmoid()).masked_fill(~play.any(-1), 0),
+                                   rtol=2e-6, atol=1e-9)
+        torch.testing.assert_close(slot_grad, torch.zeros_like(slots), rtol=0, atol=2e-9)
+
+
+def test_compact_uses_last_present_row_in_selected_seats():
+    entities = np.zeros((2, 2, 96, len(V5_ENTITY) + 1), dtype=np.int16)
+    entities[0, 0, 63, -1] = 1  # A present entity may have an unknown vocabulary row.
+    entities[1, 1, 8, -1] = 1
+    assert entity_width(entities, (np.array([0]), np.array([1]))) == 8
+    assert entity_width(entities, (np.array([1]), np.array([1]))) == 16
+    assert entity_width(entities, (np.array([0, 1]), np.array([0, 1]))) == 64
+
+
+def test_log_play_mode_is_part_of_resume_contract(tmp_path):
+    cfg = config()
+    legacy = cfg.serializable()
+    del legacy["train"]["cap_wait_mode"]
+    write_json(tmp_path / "config.json", legacy)
+    write_json(tmp_path / "state.json", {"update": 1})
+    assert saved_state(tmp_path, cfg)["update"] == 1
+    log = replace(cfg, train=replace(cfg.train, cap_wait_mode="log_play"))
+    assert log.signature() == cfg.signature()
+    with pytest.raises(ValueError, match="Effective configuration differs"):
+        saved_state(tmp_path, log)
+    bad = replace(cfg, train=replace(cfg.train, cap_wait_mode="invalid"))
+    with pytest.raises(ValueError, match="cap_wait_mode"):
+        bad.validate()
 
 
 def test_policy_cache_fingerprints_entire_checkpoint(tmp_path):
@@ -250,13 +298,93 @@ def test_v5_native_numpy_public_packet_and_private_geometry():
         frames = RolloutFrames([second])
         times, seats = np.array([0, 0]), np.array([0, 1])
         small, _ = compact.rows(frames, times, seats, "cpu")
-        assert small["ent"].shape[1] == small["timers"].shape[1] == 48
+        assert small["ent"].shape[1] == small["timers"].shape[1] < 48
+        assert not second.public["ent"][:, small["ent"].shape[1]:, -1].any()
         net = adapter.model().eval()
         with torch.no_grad():
             full = adapter.forward_policy(net, tensors(second.public, "cpu"))
             short = compact.forward_policy(net, small)
         torch.testing.assert_close(short.cmd, full.cmd)
         torch.testing.assert_close(short.heads[0].logits, full.heads[0].logits)
+
+
+@pytest.mark.native_cr
+@pytest.mark.parametrize("mode", ["stateless", "event_lstm", "frame_lstm"])
+def test_compact_rows_preserve_actor_auxiliary_critic_and_actor_gradients(mode):
+    cfg = config(mode, run=Run(device="cpu"))
+    adapter = Adapter(cfg, "cpu")
+    compact = Adapter(replace(cfg, train=replace(cfg.train, compact_learner_entities=True)), "cpu")
+    with closing(adapter.session(1, 3, training=True)) as session:
+        for _ in range(30):
+            session.step(np.zeros((2, 2), np.int64))
+        obs = session.observe(training=True)
+        targets = session.target_collector.targets(np.ones((1, 2), bool))
+    targets["aux_privileged_win"] = np.array([[.23, .77]], np.float32)
+    targets["aux_future_entity"][0, :, :3] = [.75, .5, -.2, .1]
+    targets["aux_future_entity_valid"][0, :, :3] = True
+    index = np.array([0, 0]), np.array([0, 1])
+    frames = RolloutFrames([obs])
+    full, private = adapter.rows(frames, *index, "cpu")
+    short, _ = compact.rows(frames, *index, "cpu")
+    width = short["ent"].shape[1]
+    assert full["ent"].shape[1] == 96 and 0 < width < 48 and width % 8 == 0
+    assert not targets["aux_future_entity_valid"][..., width:, :].any()
+    net = adapter.model().eval()
+    with torch.no_grad():
+        net.slot[-1].weight.normal_(std=.02)
+        net.wait[-1].weight.normal_(std=.02)
+    if mode == "frame_lstm":
+        state = torch.randn(2, 2, cfg.network.frame_hidden)
+        live = torch.tensor([[True, True], [True, False]])
+        rows = torch.tensor([2, 1])
+
+        def sequence(z):
+            return {key: value.expand(2, *value.shape) for key, value in z.items()}
+
+        full_pred = adapter.forward_chunk(net, sequence(full), state, live, rows, auxiliary=True)
+        short_pred = adapter.forward_chunk(net, sequence(short), state, live, rows, auxiliary=True)
+    else:
+        full_pred = adapter.forward(net, full, auxiliary=True)
+        short_pred = adapter.forward(net, short, auxiliary=True)
+
+    def close(a, b):
+        torch.testing.assert_close(a, b, atol=2e-6, rtol=2e-5)
+
+    close(full_pred.policy.cmd, short_pred.policy.cmd)
+    close(full_pred.policy.heads[0].logits, short_pred.policy.heads[0].logits)
+    for a, b in zip(full_pred.aux[:-1], short_pred.aux[:-1], strict=True):
+        close(a, b)
+    close(full_pred.aux[-1][:, :width], short_pred.aux[-1])
+    close(full_pred.frame_state, short_pred.frame_state)
+    full_loss = adapter.auxiliary(full_pred, private, targets, index, None)
+    short_loss = compact.auxiliary(short_pred, private, targets, index, None)
+    close(full_loss, short_loss)
+    for name, full_metric in adapter.last_aux_metrics.items():
+        short_metric = compact.last_aux_metrics[name]
+        close(full_metric.numerator, short_metric.numerator)
+        close(full_metric.support, short_metric.support)
+    weight = net.encoder.unit_token[0].weight
+    full_grad, = torch.autograd.grad(full_loss - full_pred.policy.cmd[:, 0].mean(), weight)
+    short_grad, = torch.autograd.grad(short_loss - short_pred.policy.cmd[:, 0].mean(), weight)
+    assert full_grad.norm() > 0
+    close(full_grad, short_grad)
+
+    value = adapter.privileged_critic().eval()
+    qa, pa = frames.value_rows(index, "cpu")
+    qb, pb = frames.value_rows(index, "cpu", compact=True)
+    assert qa["ent"].shape[1] == pa["ent"].shape[1] == 96
+    assert qb["ent"].shape[1] == qb["timers"].shape[1] < 48
+    assert pb["ent"].shape[1] == pb["timers"].shape[1] == width
+    with torch.no_grad():
+        for head in (value.win, value.margin, value.shape):
+            head.weight.normal_(std=.01)
+        a = value(qa, pa)
+        b = value(qb, pb)
+        for x, y in zip(a, b, strict=True):
+            close(x, y)
+        y = torch.tensor([.2, .8]), torch.tensor([.1, -.1]), torch.tensor([-.22, .22])
+        for x, y in zip(value.losses(a, *y), value.losses(b, *y), strict=True):
+            close(x, y)
 
 
 @pytest.mark.native_cr
