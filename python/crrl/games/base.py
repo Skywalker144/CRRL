@@ -19,6 +19,19 @@ def to_device(array, device):
     return torch.as_tensor(array).to(device, non_blocking=True)
 
 
+def entity_width(entities, index):
+    """Trim padding by the explicit presence bit, including anonymous entities."""
+    used = np.flatnonzero(entities[index[0], index[1], :, -1].any(axis=0))
+    buckets = int(used[-1]) // 8 + 1 if len(used) else 1
+    return min(entities.shape[2], buckets * 8)
+
+
+def gather_rows(key, column, index, width):
+    if width is not None and key in ("ent", "timers"):
+        return column[index[0], index[1], :width]
+    return column[index]
+
+
 @dataclass
 class Observation:
     public: ArrayFields
@@ -65,22 +78,28 @@ class RolloutFrames(tuple):
         return {key: np.stack([frame.privileged[key] for frame in self])
                 for key in self[0].privileged}
 
-    def value_rows(self, index, device):
+    def value_rows(self, index, device, *, compact=False):
         public = self.columns[0]
-        return ({key: to_device(column[index], device) for key, column in self.value_columns.items()},
-                {key: to_device(public[key][index], device) for key in ("ent", "timers", "scalars")})
+        private = self.value_columns
+        private_width = entity_width(private["ent"], index) if compact else None
+        public_width = entity_width(public["ent"], index) if compact else None
+        return ({key: to_device(gather_rows(key, column, index, private_width), device)
+                 for key, column in private.items()},
+                {key: to_device(gather_rows(key, public[key], index, public_width), device)
+                 for key in ("ent", "timers", "scalars")})
 
 
-def frame_rows(frames, times, seats, device, *, padded=None, prepare_field=None, entity_width=None):
+def frame_rows(frames, times, seats, device, *, padded=None, prepare_field=None, compact=False):
     """Gather in minibatch order and pad ragged fields to the selected frames' maximum."""
     if not isinstance(frames, RolloutFrames):
         frames = RolloutFrames(frames)
+    public, private = frames.columns
+    batch = times, seats
+    width = entity_width(public["ent"], batch) if compact else None
+
     def gather(key, column):
         if isinstance(column, np.ndarray):
-            if entity_width is not None and key in ("ent", "timers"):
-                array = column[times, seats, :entity_width]
-            else:
-                array = column[times, seats]
+            array = gather_rows(key, column, batch, width)
             if prepare_field is not None and key == prepare_field[0]:
                 array = prepare_field[1](array)
             return to_device(array, device)
@@ -92,7 +111,6 @@ def frame_rows(frames, times, seats, device, *, padded=None, prepare_field=None,
         index[axis + 1] = slice(int(widths[times].max()))
         return to_device(values[tuple(index)], device)
 
-    public, private = frames.columns
     return ({key: gather(key, column) for key, column in public.items()},
             {key: gather(key, column) for key, column in private.items()})
 
