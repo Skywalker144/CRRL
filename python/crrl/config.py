@@ -128,6 +128,7 @@ class Train:
     event_lambdas: tuple[float, ...] = field(default=(), kw_only=True)
     cap_wait_cost_per_second: float = field(default=0.0, kw_only=True)
     cap_wait_grace_seconds: float = field(default=1.0, kw_only=True)
+    cap_wait_mode: str = field(default="linear", kw_only=True)
     critic_lr: float = field(default=1e-4, kw_only=True)
     critic_epochs: int = field(default=2, kw_only=True)
     critic_minibatch: int = field(default=512, kw_only=True)
@@ -224,7 +225,9 @@ class Config:
             for key in inactive_fields(name, network.get("arch"), network.get("memory_mode")):
                 del schema[key]
             raw = data[name]
-            optional = LEGACY_PFSP_FIELDS if part is SelfPlay else ()
+            # Checkpoints written before log_play used the linear loss.
+            optional = (LEGACY_PFSP_FIELDS if part is SelfPlay else
+                        {"cap_wait_mode"} if part is Train else ())
             if (not isinstance(raw, dict) or set(raw) - schema.keys()
                     or schema.keys() - raw.keys() - set(optional)):
                 raise ValueError(f"Invalid fields in {name}")
@@ -305,6 +308,7 @@ class Config:
                 "Expected 0 < vtrace_c_bar <= vtrace_rho_bar <= 1")
         require(min(t.cap_wait_cost_per_second, t.cap_wait_grace_seconds) >= 0,
                 "Cap WAIT cost and grace must be nonnegative")
+        require(t.cap_wait_mode in {"linear", "log_play"}, "Unknown train.cap_wait_mode")
         require(s.surrogate in SURROGATES and s.magnet_mode in MAGNETS and s.league_mode in LEAGUES,
                 "Unknown surrogate, magnet_mode or league_mode")
         require(s.prior_mode in {"none", "game_default"} and
