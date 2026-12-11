@@ -25,6 +25,8 @@ The old policy and each fixed regularization reference replay the observation hi
 
 Advantage normalization, policy loss, anchor KL and magnet loss use frames with at least one legal card. Value and auxiliary losses use all active learner frames. The separate CR shaping return uses its own discount and WAIT/play traces of 0.995 and 0.92 under GAE. Under GAE, V4 renormalizes the combined advantage and stops fitting the shaping value once its scheduled weight reaches zero. [CR priors and auxiliary supervision](cr.md)
 
+The cap-WAIT regularizer applies to selectable full-elixir frames after the grace period. It scales by the exposure divided by one 0.25-second decision. `linear` uses the WAIT probability. `log_play` uses the negative log of the total legal play probability, computed in log space. Its gradient with respect to a WAIT gate logit is the scaled WAIT probability. The conditional slot distribution sums to one at a fixed gate. The gate can still learn through V5's slot and spatial evidence. Paid frames participate in anchor KL like other selectable frames. [Regularizer](../python/crrl/core/regularizers.py)
+
 ## BattleNetV5 state values
 
 After a complete rollout, the stateless Privileged Critic predicts both seats from the true board, both hand and queue states, reserves, pending plays and each player's card exposure. Bootstrap scores are projected to sum to one for win values or zero for signed values. The primary head fits the terminal win/draw/loss score using BCE. Two 101-point categorical heads encode scalar TD targets by linear interpolation. Their expected values feed the return estimators.
