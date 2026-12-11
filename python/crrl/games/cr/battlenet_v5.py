@@ -123,7 +123,7 @@ class V5Encoder(PublicFeatures, nn.Module):
         x, y = xy.long().unbind(-1)
         return y.clamp(0, 31) * 18 + x.clamp(0, 17)
 
-    def prepare_inputs(self, z):
+    def prepare_inputs(self, z, *, decode_units=True):
         ent = z["ent"]
         valid = ent[..., -1] != 0
         cells = self.cells(ent[..., 3:5].float() / 1000)
@@ -132,12 +132,12 @@ class V5Encoder(PublicFeatures, nn.Module):
                                3 * CELLS),
             self.cell_segments(z["pending_cell"].long(), CELLS),
             self.cell_segments(cells[:, :MAX_ENTITY_TOKENS].masked_fill(~valid[:, :MAX_ENTITY_TOKENS], CELLS),
-                               CELLS),
+                               CELLS) if decode_units else None,
         )}
 
-    def encode_board(self, z, hp):
+    def encode_board(self, z, hp, *, decode_units=True):
         if "board_layout" not in z:
-            z = self.prepare_inputs(z)
+            z = self.prepare_inputs(z, decode_units=decode_units)
         entities, pending, tokens = z["board_layout"]
         ent = z["ent"]
         features = self.entity_features(ent, z["timers"])
@@ -361,7 +361,8 @@ class BattleNetV5(nn.Module):
                 with_value, memory=None):
         batch = len(board)
         history = 9 if memory is None else 0
-        entity, region, own, seen, _history, policy, aux = tokens.split((48, 36, 8, 8, history, 1, 1), 1)
+        units_count = min(z["ent"].shape[1], MAX_ENTITY_TOKENS)
+        entity, region, own, seen, _history, policy, aux = tokens.split((units_count, 36, 8, 8, history, 1, 1), 1)
         if memory is not None:
             policy_memory, slot_memory, aux_memory = self.memory_readouts(self.memory_norm(memory)).chunk(3, -1)
             policy = policy + policy_memory[:, None]
