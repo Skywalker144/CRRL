@@ -6,6 +6,7 @@ import numpy as np
 
 from ..base import Observation, Transition
 from .arena import DECISION_SECONDS, DECISION_TICKS, HP, OBS_VERSION, V5_ENTITY, V5_OBS_VERSION, V5_TIMERS, Arena, pending_cells
+from .bots import available_bots, bot_class
 from .catalog import CLASSIC_DECKS
 from .targets import LeagueTargets, V5Targets
 
@@ -86,9 +87,21 @@ class PrivilegedObservation:
             "elixir_reserved", "pending.card", "pending.x", "pending.y", "pending.ticks",
         ))
         self.fields = arena.registry.view(arena.v.fields, names)
+        self.entity_columns = tuple(self.entity_column(key) for key in V5_ENTITY + V5_TIMERS)
+
+    def entity_column(self, key):
+        if key in ("dx", "dy"):
+            return None
+        if key.startswith("buff_") and key != "buff_count":
+            name, index = key.rsplit("_", 1)
+            return self.fields[f"entity.{name}.true"][..., int(index)]
+        return self.fields[f"entity.{key}.true"]
 
     def entities(self):
         a, fields = self.arena, self.fields
+        if a.native_packing:
+            return a.native_v5(self.entity_columns, fields["entity.present"], fields["entity.target.true"],
+                               privileged=True)
         present = fields["entity.present"].astype(bool)
         counts = present.sum(1)
         width = max(1, int(counts.max()))
@@ -321,15 +334,9 @@ class ArenaSession:
         if not hasattr(self, "_bots"):
             self._bots = {}
         if name not in self._bots:
-            if name == "ScriptedBot":
-                from crforge_env.scripted import ScriptedBot
-                bot = ScriptedBot()
-            elif name == "PekkaBot" and self.adapter.deck == CLASSIC_DECKS["pekka-bridge"]:
-                from .pekka_bot import PekkaBot
-                bot = PekkaBot()
-            else:
+            if name not in available_bots(self.arena.catalog.names):
                 raise ValueError(f"{name} is unavailable for this deck")
-            self._bots[name] = bot.bind(self.arena.v)
+            self._bots[name] = bot_class(name)().bind(self.arena.v)
         bot = self._bots[name]
         actions = []
         for s in seats:
