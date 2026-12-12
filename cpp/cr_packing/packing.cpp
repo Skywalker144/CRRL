@@ -1,10 +1,11 @@
-// CPU packing of the pinned crforge public observation. NumPy owns all buffers.
+// CPU packing of the pinned crforge observations. NumPy owns all output buffers.
 #define PY_SSIZE_T_CLEAN
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 #include <Python.h>
 #include <numpy/arrayobject.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <initializer_list>
 #include <numeric>
@@ -134,39 +135,166 @@ PyObject* entities(PyObject*, PyObject* args) {
     return PyLong_FromLong(dropped);
 }
 
-// The Python packer supplies the same priority keys to both this sorter and
-// NumPy. Break equal keys by source row to match stable lexsort.
-PyObject* entity_order(PyObject*, PyObject* args) {
-    PyObject *keys_arg, *counts_arg;
-    if (!PyArg_ParseTuple(args, "OO", &keys_arg, &counts_arg)) return nullptr;
-    auto* keys = array(keys_arg, NPY_INT32, 3);
-    auto* counts = array(counts_arg, NPY_INT32, 1);
-    if (!keys || PyArray_STRIDE(keys, 2) != sizeof(int32_t))
-        return invalid("expected contiguous int32 public entity keys");
-    const auto batch = PyArray_DIM(keys, 0), capacity = PyArray_DIM(keys, 1), width = PyArray_DIM(keys, 2);
-    if (capacity < 1 || width < 1 || !shape(counts, {batch}))
-        return invalid("invalid public entity ordering layout");
-    for (npy_intp b = 0; b < batch; ++b) {
-        const auto n = at1<int32_t>(counts, b);
-        if (n < 0 || n > capacity) return invalid("invalid public entity count");
+// V5_ENTITY followed by V5_TIMERS, in arena.py order. Keep each seat's
+// normalized rows in scratch space only until its tokens have been written.
+enum V5Field { row_id, kind, side, x, y, dx, dy, max_hp = 8, flags, deploy_ms,
+               target_x, target_y, attack_ms = 14, aim_x = 16, aim_y,
+               timer_begin = 25, field_count = timer_begin + 7 };
+struct V5Row {
+    int priority;
+    int32_t cost;
+    std::array<int32_t, field_count> data;
+    bool target;
+
+    bool operator<(const V5Row& other) const {
+        if (priority != other.priority) return priority < other.priority;
+        if (cost != other.cost) return cost > other.cost;
+        const auto hp = std::max(0, data[max_hp]), rhs = std::max(0, other.data[max_hp]);
+        if (hp != rhs) return hp > rhs;
+        const auto diff = std::mismatch(data.begin(), data.end(), other.data.begin());
+        if (diff.first != data.end()) return *diff.first < *diff.second;
+        return target < other.target;
     }
-    npy_intp dims[] = {batch, capacity};
-    auto* out = reinterpret_cast<Array*>(PyArray_SimpleNew(2, dims, NPY_INT32));
-    if (!out) return nullptr;
+};
+
+// Match NumPy int32 arithmetic before clipping, including INT32_MIN.
+int32_t reflect(int32_t extent, int32_t value) {
+    int64_t result = int64_t(extent) - value;
+    if (result > INT32_MAX) result -= int64_t{1} << 32;
+    return static_cast<int32_t>(result);
+}
+
+PyObject* pack_v5(PyObject*, PyObject* args) {
+    PyObject *fields, *counts_arg, *target_arg, *flip_arg, *cost_arg;
+    PyObject *tokens_arg, *timers_arg, *grid_arg, *ids_arg;
+    int tower, character, building, area, projectile, building_flag, privileged;
+    if (!PyArg_ParseTuple(args, "OOOOO(iiiiii)pOOOO", &fields, &counts_arg, &target_arg, &flip_arg,
+                          &cost_arg, &tower, &character, &building, &area, &projectile, &building_flag,
+                          &privileged, &tokens_arg, &timers_arg, &grid_arg, &ids_arg)) return nullptr;
+    auto* target = array(target_arg, privileged ? NPY_INT32 : NPY_BOOL, 2);
+    auto* counts = array(counts_arg, NPY_INT32, privileged ? 2 : 1);
+    auto* flips = array(flip_arg, NPY_BOOL, 1);
+    auto* costs = array(cost_arg, NPY_INT32, 1);
+    auto* tokens = array(tokens_arg, NPY_INT16, 3, true);
+    auto* timers = array(timers_arg, NPY_INT32, 3, true);
+    auto* grid = array(grid_arg, NPY_UINT8, 4, true);
+    auto* ids = array(ids_arg, NPY_INT16, 2, true);
+    if (!target || !costs || !PyTuple_Check(fields) || PyTuple_GET_SIZE(fields) != field_count)
+        return invalid("invalid V5 entity fields");
+    const auto batch = PyArray_DIM(target, 0), capacity = PyArray_DIM(target, 1);
+    if (batch > NPY_MAX_INTP / 2 || capacity > INT16_MAX)
+        return invalid("V5 entity table too large");
+    const auto seats = privileged ? 2 * batch : batch;
+    if (!(privileged ? shape(counts, {batch, capacity}) : shape(counts, {batch})) ||
+        !shape(flips, {seats}) || !shape(tokens, {seats, token_capacity, timer_begin + 1}) ||
+        !shape(timers, {seats, token_capacity, field_count - timer_begin}) ||
+        !shape(grid, {seats, 2, 32, 18}) ||
+        (ids_arg != Py_None && (privileged || !shape(ids, {seats, token_capacity}))))
+        return invalid("invalid V5 entity packing layout");
+    Array* src[field_count] = {};
+    for (int k = 0; k < field_count; ++k) {
+        if (privileged && (k == dx || k == dy)) continue;
+        src[k] = array(PyTuple_GET_ITEM(fields, k), NPY_INT32, 2);
+        if (!shape(src[k], {batch, capacity})) return invalid("invalid V5 entity column");
+    }
+    std::vector<V5Row> rows;
+    std::vector<int> order;
+    try {
+        rows.resize(capacity);
+        order.resize(capacity);
+    } catch (...) {
+        return PyErr_NoMemory();
+    }
+
+    const char* error = nullptr;
     Py_BEGIN_ALLOW_THREADS
-    for (npy_intp b = 0; b < batch; ++b) {
-        auto* order = static_cast<int32_t*>(PyArray_GETPTR2(out, b, 0));
-        std::iota(order, order + capacity, 0);
-        std::sort(order, order + at1<int32_t>(counts, b), [&](int i, int j) {
-            const auto* x = static_cast<const int32_t*>(PyArray_GETPTR3(keys, b, i, 0));
-            const auto* y = static_cast<const int32_t*>(PyArray_GETPTR3(keys, b, j, 0));
-            for (npy_intp k = 0; k < width; ++k)
-                if (x[k] != y[k]) return x[k] < y[k];
-            return i < j;
+    for (npy_intp b = 0; b < seats && !error; ++b) {
+        const auto g = privileged ? b / 2 : b;
+        const auto limit = privileged ? capacity : at1<int32_t>(counts, b);
+        if (limit < 0 || limit > capacity) {
+            error = "invalid V5 entity count";
+            break;
+        }
+        int n = 0;
+        for (int i = 0; i < limit; ++i) {
+            if (privileged && !at2<int32_t>(counts, g, i)) continue;
+            auto& r = rows[n++];
+            auto& d = r.data;
+            for (int k = 0; k < field_count; ++k)
+                d[k] = src[k] ? at2<int32_t>(src[k], g, i) : 0;
+            r.target = privileged ? at2<int32_t>(target, g, i) >= 0 : at2<npy_bool>(target, g, i);
+            if (privileged) {
+                // True coordinates are physical. Convert to viewer space before
+                // sorting. Horizontal data augmentation comes after sorting.
+                const int viewer = b % 2;
+                if (d[side] < 2) d[side] ^= viewer;
+                const int extent = viewer ? 32000 : 18000;
+                for (int k : {x, target_x, aim_x}) {
+                    auto& v = d[k + viewer];
+                    if (k == target_x ? r.target : v >= 0) v = reflect(extent, v);
+                }
+            }
+            if (!r.target) d[target_x] = d[target_y] = 0;
+            if (d[kind] != projectile || d[aim_x] == -1) d[aim_x] = d[aim_y] = -1;
+            const auto id = int64_t(d[row_id]) + 1;
+            if (id < 0 || id > INT32_MAX || id >= PyArray_DIM(costs, 0)) {
+                error = "invalid V5 entity vocabulary ID";
+                break;
+            }
+            r.cost = at1<int32_t>(costs, id);
+            const bool troop = d[kind] == character;
+            const bool structure = d[kind] == building || (troop && (d[flags] & building_flag));
+            if (d[kind] == tower) r.priority = 0;
+            else if (structure || (troop && (r.cost >= 3000 || d[max_hp] >= 700))) r.priority = 1;
+            else if (troop || d[kind] == area) r.priority = 2;
+            else r.priority = d[kind] == projectile ? 3 : 4;
+        }
+        if (error) break;
+        std::iota(order.begin(), order.begin() + n, 0);
+        std::sort(order.begin(), order.begin() + n, [&](int i, int j) {
+            return rows[i] < rows[j] || (i < j && !(rows[j] < rows[i]));
         });
+        // Mark both ends of equal adjacent keys, including the 48/49 boundary.
+        // The final source-row tie breaker is never evidence of identity.
+        if (ids) {
+            auto* out = static_cast<int16_t*>(PyArray_GETPTR2(ids, b, 0));
+            for (int i = 0; i < std::min(n, token_capacity); ++i) {
+                out[i] = static_cast<int16_t>(order[i]);
+                if (i && i < 49 && !(rows[order[i - 1]] < rows[order[i]]))
+                    out[i - 1] = out[i] = -1;
+            }
+        }
+        const bool flip = at1<npy_bool>(flips, b);
+        for (int i = 0; i < n; ++i) {
+            auto& r = rows[order[i]];
+            auto& d = r.data;
+            if (flip) d[x] = reflect(18000, d[x]);
+            if (i >= token_capacity) {
+                const int owner = std::clamp(d[side], 0, 1);
+                const int col = std::clamp(d[x] / 1000, 0, 17), line = std::clamp(d[y] / 1000, 0, 31);
+                ++*static_cast<uint8_t*>(PyArray_GETPTR4(grid, b, owner, line, col));
+                continue;
+            }
+            if (flip) {
+                d[dx] = reflect(0, d[dx]);
+                if (r.target) d[target_x] = reflect(18000, d[target_x]);
+                if (d[aim_x] != -1) d[aim_x] = reflect(18000, d[aim_x]);
+            }
+            auto* token = static_cast<int16_t*>(PyArray_GETPTR3(tokens, b, i, 0));
+            auto* time = static_cast<int32_t*>(PyArray_GETPTR3(timers, b, i, 0));
+            std::copy(d.begin() + timer_begin, d.end(), time);
+            ++d[row_id];
+            d[deploy_ms] = d[attack_ms] = 0;
+            d[flags] &= 0xffff;
+            if (d[flags] > 32767) d[flags] -= 65536;
+            for (int k = 0; k < timer_begin; ++k)
+                token[k] = static_cast<int16_t>(std::clamp(d[k], -32768, 32767));
+            token[timer_begin] = 1;
+        }
     }
     Py_END_ALLOW_THREADS
-    return reinterpret_cast<PyObject*>(out);
+    if (error) return invalid(error);
+    Py_RETURN_NONE;
 }
 
 PyObject* history(PyObject*, PyObject* args) {
@@ -384,7 +512,7 @@ PyMethodDef methods[] = {
     {"masks", masks, METH_VARARGS, "Mirror and pack public placement masks."},
     {"unit_targets", unit_targets, METH_VARARGS, "Aggregate privileged unit strength and spatial labels."},
     {"entities", entities, METH_VARARGS, "Pack sorted public entity tokens and overflow."},
-    {"entity_order", entity_order, METH_VARARGS, "Sort V5 public entity keys."},
+    {"pack_v5", pack_v5, METH_VARARGS, "Pack V5 public or privileged entity columns."},
     {"history", history, METH_VARARGS, "Update visible events."},
     {"public_cycles", public_cycles, METH_VARARGS, "Read the four latest shown enemy cards."},
     {nullptr, nullptr, 0, nullptr}

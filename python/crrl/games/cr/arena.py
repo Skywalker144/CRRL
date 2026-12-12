@@ -67,6 +67,8 @@ def packing_backend():
     if backend not in ("auto", "numpy", "native"):
         raise ValueError(f"unknown observation packer {backend}")
     if _packing is not None and backend != "numpy":
+        if not hasattr(_packing, "pack_v5"):
+            raise RuntimeError("outdated CR packer; rebuild with bash scripts/build.sh")
         return "native"
     if backend == "native":
         raise RuntimeError("native packer unavailable; build the C++ extension")
@@ -352,8 +354,8 @@ class Arena:
         )
         if version == V5_OBS_VERSION:
             m = max(1, int(cnt.max()))
-            packed_v5 = self.pack_v5(raw[:, :m, self.v5_columns], cnt, raw[:, :m, self.s.entity["target"]] >= 0,
-                                     entity_rows=entity_rows)
+            packed_v5 = self.pack_v5(raw[:, :m], cnt, raw[:, :m, self.s.entity["target"]] >= 0,
+                                     columns=self.v5_columns, entity_rows=entity_rows)
             v5, source_rows = packed_v5 if entity_rows else (packed_v5, None)
             ent, overflow = v5["ent"], v5["overflow"]
             self.overflow += int(np.maximum(cnt - 96, 0).sum())
@@ -425,11 +427,29 @@ class Arena:
         building = (kind == self.s.kinds.get("building", -1)) | (character & ((flags & self.s.flags["building"]) != 0))
         return character, building
 
-    def pack_v5(self, data, counts, target, *, entity_rows=False):
+    def native_v5(self, fields, counts, target, *, privileged=False, entity_rows=False):
+        """For the Critic, counts is a sparse presence table and target contains raw IDs."""
+        kinds = self.s.kinds
+        schema = (kinds["tower"], kinds["character"], kinds.get("building", -1),
+                  kinds["area"], kinds["projectile"], self.s.flags["building"])
+        ent = np.zeros((self.b, 96, len(V5_ENTITY) + 1), np.int16)
+        timers = np.zeros((self.b, 96, len(V5_TIMERS)), np.int32)
+        overflow = np.zeros((self.b, 2, 32, 18), np.uint8)
+        ids = np.full((self.b, 96), -1, np.int16) if entity_rows else None
+        _packing.pack_v5(fields, counts, target, self.flips, self.v5_cost, schema, privileged,
+                         ent, timers, overflow, ids)
+        result = dict(ent=ent, timers=timers, overflow=overflow)
+        return (result, ids) if entity_rows else result
+
+    def pack_v5(self, data, counts, target, *, columns=None, entity_rows=False):
         """Order on publicly expressible properties before applying the seat's horizontal flip."""
         counts = np.ascontiguousarray(counts, dtype=np.int32)
+        if self.native_packing:
+            indices = range(data.shape[-1]) if columns is None else columns
+            fields = tuple(data[..., i] for i in indices)
+            return self.native_v5(fields, counts, target, entity_rows=entity_rows)
         width = data.shape[1]
-        data = data.copy()
+        data = data.copy() if columns is None else data[..., columns]
         data[..., 11:13] = np.where(target[..., None], data[..., 11:13], 0)
         aim = (data[..., 1] == self.s.kinds["projectile"]) & (data[..., 16] != -1)
         data[..., 16:18] = np.where(aim[..., None], data[..., 16:18], -1)
@@ -445,11 +465,8 @@ class Arena:
         )
         keys = np.concatenate((priority[..., None], -cost[..., None], -maximum.clip(min=0)[..., None],
                                data, target[..., None]), axis=-1, dtype=np.int32)
-        if self.native_packing:
-            order = _packing.entity_order(np.ascontiguousarray(keys), counts)
-        else:
-            invalid = np.arange(width) >= counts[:, None]
-            order = np.lexsort((*np.moveaxis(keys, -1, 0)[::-1], invalid), axis=1)
+        invalid = np.arange(width) >= counts[:, None]
+        order = np.lexsort((*np.moveaxis(keys, -1, 0)[::-1], invalid), axis=1)
 
         rows = self.rows[:, None]
         order96 = order[:, :96]
