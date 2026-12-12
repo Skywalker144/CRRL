@@ -87,6 +87,14 @@ def test_step_graph_and_chunk_match_with_live_masks(bf16, monkeypatch):
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     base = settings()
     cfg = replace(base, environment=replace(base.environment, games=2), train=replace(base.train, bf16=bf16))
+    # Batch-size-dependent BF16 rounding depends on both weights and initial
+    # memory. Use the run's initialization seed independently of test order.
+    with torch.random.fork_rng():
+        torch.manual_seed(cfg.run.seed)
+        check_step_and_chunk(cfg, bf16)
+
+
+def check_step_and_chunk(cfg, bf16):
     adapter = Adapter(cfg, "cuda")
     model = adapter.model().to("cuda").eval()
     rng = np.random.default_rng(78)
@@ -137,6 +145,34 @@ def test_step_graph_and_chunk_match_with_live_masks(bf16, monkeypatch):
         torch.testing.assert_close(bank, state, atol=0, rtol=0)
         packet = next(p for p in actor.packets.values() if p.frame_state is not None)
         assert not packet.frame_state[1:].count_nonzero()
+
+
+@pytest.mark.gpu
+@pytest.mark.native_cr
+def test_spatial_layout_leaves_frame_memory_unchanged(monkeypatch):
+    cfg = settings()
+    adapter = Adapter(cfg, "cuda")
+    with torch.random.fork_rng(), torch.no_grad(), closing(adapter.session(2, 92)) as arena:
+        # Stress initializations where BF16 batch shape affects the recurrent state.
+        for seed in (1, 10, 11, 15, 16):
+            torch.manual_seed(seed)
+            monkeypatch.setenv("CRRL_V5_SPATIAL_LAYOUT", "channels_last")
+            original = adapter.model().cuda().eval()
+            original.slot[-1].weight.normal_(std=.06)
+            original.wait[-1].weight.normal_(std=.06)
+            memory = initial_frame_state(original, 4, "cuda").normal_(std=.1)
+            monkeypatch.setenv("CRRL_V5_SPATIAL_LAYOUT", "nchw")
+            current = adapter.model().cuda().eval()
+            current.load_state_dict(original.state_dict())
+            obs = tensors(arena.observe().public, "cuda")
+            live = torch.ones(4, 4, dtype=torch.bool, device="cuda")
+            sequence = {k: x.expand(4, *x.shape) for k, x in obs.items()}
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                def states(model):
+                    step = model(obs, frame_state=memory)[1]
+                    return step, model.forward_chunk(sequence, memory, live)[1]
+
+                torch.testing.assert_close(states(current), states(original), rtol=0, atol=0)
 
 
 @pytest.mark.gpu
