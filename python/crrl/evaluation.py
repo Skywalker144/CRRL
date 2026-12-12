@@ -14,6 +14,7 @@ import torch
 from .core.psro_solver import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
 from .core.trainer import device_generator, initialized, take_fields, verify_policy
 from .games.cr.adapter import initial_frame_state, observation_contract
+from .games.cr.bots import available_bots, bot_class
 from .games.cr.catalog import CLASSIC6, CLASSIC_DECKS
 from .games.cr.parallel import OpeningPlan, opening_plan
 from .games.base import MatchResult
@@ -25,8 +26,9 @@ MATCH_CACHE_VERSION = 8
 def load_entrant(adapter, entrant):
     if isinstance(entrant, str) and entrant.startswith("bot:"):
         name = entrant.removeprefix("bot:")
-        if name not in adapter.bots:
-            raise ValueError(f"Unknown CR bot {name!r}. Choices: {', '.join(adapter.bots)}")
+        choices = available_bots(adapter.catalog.names)
+        if name not in choices:
+            raise ValueError(f"Unknown CR bot {name!r}. Choices: {', '.join(choices)}")
         return name
     checkpoint = entrant if isinstance(entrant, dict) else load(Path(entrant))
     source = verify_policy(checkpoint, adapter, evaluation=True)
@@ -37,9 +39,7 @@ def load_entrant(adapter, entrant):
 
 def _cache_entrant(entrant, files):
     if isinstance(entrant, str) and entrant.startswith("bot:"):
-        module = {"bot:ScriptedBot": "crforge_env.scripted", "bot:PekkaBot": "crrl.games.cr.pekka_bot"}.get(entrant)
-        if module is None:
-            raise ValueError(f"Unknown CR bot {entrant!r}")
+        module = bot_class(entrant.removeprefix("bot:")).__module__
         fingerprint = hashlib.sha256(Path(find_spec(module).origin).read_bytes()).hexdigest()
         return f"{entrant}:{fingerprint}", entrant
     if isinstance(entrant, dict):
