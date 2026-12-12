@@ -154,13 +154,13 @@ def test_web_loads_compatible_checkpoint(tmp_path, kind, deck, pool_size):
         assert len(state["human"]["hand"]) == 4
         assert state["deck_title"] == " vs ".join(play.DECK_LABELS[state[k]] for k in ("human_deck", "opponent_deck"))
         assert battle.replay()[1]["title"].startswith(state["deck_title"])
-        assert {"run / latest.pt", "ScriptedBot"} <= set(state["classic_opponents"])
+        assert {"run / latest.pt", "ScriptedBot", "HeuristicBot"} <= set(state["classic_opponents"])
         assert "fixed / latest.pt" not in state["classic_opponents"]
         with pytest.raises(play.RequestError):
             battle.new_game(dict(opponent="fixed / latest.pt", human_deck="xbow"))
         assert battle.id == state["game_id"]
         for seat in (0, 1):
-            result = battle.new_game(dict(opponent="ScriptedBot", human_seat=seat, seed=91,
+            result = battle.new_game(dict(opponent=("ScriptedBot", "HeuristicBot")[seat], human_seat=seat, seed=91,
                                           human_deck="hog-cycle", opponent_deck="pekka-bridge"))
             assert result["deck_title"] == "2.6 野猪 vs 皮卡槌"
             for player, key in ((seat, "hog-cycle"), (1 - seat, "pekka-bridge")):
