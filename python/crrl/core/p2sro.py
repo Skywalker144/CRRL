@@ -51,7 +51,7 @@ class P2SRORunner:
     def initialize(self, weights=None):
         self.oracle.reset("p2sro/bootstrap", self.oracle.config.run.seed, weights)
         first = self.artifact("population", "p0000", self.oracle.policy(update=0))
-        self.state = dict(version=1, config=self.oracle.config.serializable(), update=0, elapsed=0.0,
+        self.state = dict(version=1, eval_protocol=2, config=self.oracle.config.serializable(), update=0, elapsed=0.0,
                           cursor=0, slice_updates=0, levels=[], next_id=0,
                           population=[dict(id="p0000", file=first, update=0)], win_rates=[[0.5]],
                           wins=[[0.0]], games=[[0]], matches=[], admissions=[], last_metric=None, target=None)
@@ -65,8 +65,10 @@ class P2SRORunner:
 
         self.state = read_json(self.journal)
         s = self.state
-        if (s["version"] != 1 or
-                _training_config(s["config"]) != _training_config(self.oracle.config.serializable())
+        protocol = s.get("eval_protocol", 1)
+        if (s["version"] != 1 or protocol not in (1, 2)
+                or (s["last_metric"] is not None and s["last_metric"]["update"] != s["update"])
+                or _training_config(s["config"]) != _training_config(self.oracle.config.serializable())
                 or len(s["levels"]) != self.config.pipeline_levels
                 or not 0 <= s["cursor"] < len(s["levels"])):
             raise ValueError("P2SRO journal does not match this run configuration")
@@ -78,6 +80,17 @@ class P2SRORunner:
         for file in names:
             if file is not None and not (self.output / file).is_file():
                 raise RuntimeError(f"Missing committed P2SRO artifact {file}")
+        for level in s["levels"]:
+            payload = load(self.output / level["checkpoint"])
+            # Legacy journals only carried the local count inside the learner.
+            if protocol == 1:
+                level.setdefault("updates", payload["update"])
+            count = level.get("updates")
+            if count != payload["update"] or not level["fixed_updates"] <= count <= s["update"]:
+                raise ValueError("P2SRO oracle update differs from journal")
+            if hasattr(self.oracle, "validate_state"):
+                self.oracle.validate_state(payload, expected_update=count,
+                                           expected_scope=f"p2sro/oracle-{level['id']:06d}")
         self.resident = None
         self.publish_population()
         self.prune_training_states()
@@ -101,8 +114,9 @@ class P2SRORunner:
 
     def publish_population(self):
         s = self.state
-        write_json(self.output / "population.json", {k: s[k] for k in
-                   ("update", "population", "win_rates", "prd", "nash", "elo", "matches", "admissions")})
+        fields = ("update", "population", "win_rates", "prd", "nash", "elo", "matches", "admissions")
+        write_json(self.output / "population.json",
+                   dict(eval_protocol=s.get("eval_protocol", 1), **{k: s[k] for k in fields}))
 
     def prd(self, matrix):
         return solve_projected_replicator_dynamics(matrix, exploration_gamma=self.config.prd_exploration_gamma)
@@ -130,8 +144,15 @@ class P2SRORunner:
         checkpoint = self.artifact("active/.checkpoints", f"o{key:06d}", self.oracle.state())
         policy = self.artifact("active/snapshots", f"o{key:06d}", self.oracle.policy(update=s["update"]))
         self.resident = key
-        return dict(id=key, checkpoint=checkpoint, snapshot=policy, fixed_updates=0, evals=[],
+        return dict(id=key, checkpoint=checkpoint, snapshot=policy, updates=0, fixed_updates=0, evals=[],
                     best=None, best_score=None, best_update=None)
+
+    def panel_seed(self, phase):
+        n = len(self.state["population"])
+        if self.state.get("eval_protocol", 1) == 1:
+            return (0x503 if phase == "target" else 0x5030) + n
+        # Reserve adjacent seeds for the opening and both policy samplers.
+        return 0x5030 + 16 * n + 4 * ("target", "assess", "admit").index(phase)
 
     def panels(self, candidate, paths, *, seed):
         return [self.oracle.play(self.output / candidate, self.output / member, self.config.pipeline_eval_pairs, seed)
@@ -145,20 +166,24 @@ class P2SRORunner:
         paths = [member["file"] for member in s["population"]]
         matrix = s["win_rates"]
         weights = s["prd"]["weights"]
+        seed = self.panel_seed("target")
         for level in s["levels"][:index]:
             snapshot = level["snapshot"]
-            scores = [result.score for result in self.panels(snapshot, paths, seed=0x503 + len(s["population"]))]
+            scores = [result.score for result in self.panels(snapshot, paths, seed=seed)]
             matrix = expand(matrix, scores)
             paths.append(snapshot)
         if index:
             weights = self.prd(matrix).weights.tolist()
-        s["target"] = dict(paths=paths, weights=weights, win_rates=matrix)
+        s["target"] = dict(paths=paths, weights=weights, win_rates=matrix, seed=seed,
+                           pairs_per_opponent=self.config.pipeline_eval_pairs)
         return s["target"]
 
     def assess(self, level, policy):
         s, cfg = self.state, self.config
         members = [p["file"] for p in s["population"]]
-        panels = self.panels(policy, members, seed=0x5030 + len(members))
+        seed = self.panel_seed("assess")
+        panels = self.panels(policy, members, seed=seed)
+        level.update(assess_seed=seed, assess_games=sum(p.games for p in panels))
         score = float(np.dot(s["prd"]["weights"], [result.score for result in panels]))
         level["evals"].append(score)
         if level["best_score"] is None or score > level["best_score"]:
@@ -181,7 +206,8 @@ class P2SRORunner:
         n = len(old)
         key = f"p{n:04d}"
         policy = self.artifact("population", key, load(self.output / level["best"]))
-        panels = self.panels(policy, [item["file"] for item in old], seed=0x5030 + n)
+        seed = self.panel_seed("admit")
+        panels = self.panels(policy, [item["file"] for item in old], seed=seed)
         sites = np.arange(n)
         counts = np.array([p.games for p in panels])
         points = np.array([p.wins + .5 * p.draws for p in panels])
@@ -189,10 +215,15 @@ class P2SRORunner:
         wins[:-1, :-1], games[:-1, :-1] = s["wins"], s["games"]
         wins[n, sites], wins[sites, n] = points, counts - points
         games[n, sites] = games[sites, n] = counts
-        s["matches"].extend(dict(left=key, right=entrant["id"], wins=p.wins, draws=p.draws, losses=p.losses)
+        s["matches"].extend(dict(left=key, right=entrant["id"], seed=seed, games=p.games,
+                                 wins=p.wins, draws=p.draws, losses=p.losses)
                             for entrant, p in zip(old, panels))
         response = points / counts
         s["admissions"].append(dict(id=key, update=s["update"], oracle_id=level["id"], reason=reason,
+                                    eval_protocol=s.get("eval_protocol", 1), target_seed=self.panel_seed("target"),
+                                    assess_seed=level["assess_seed"], assess_games=level["assess_games"],
+                                    admit_seed=seed, admit_games=int(counts.sum()),
+                                    pairs_per_opponent=self.config.pipeline_eval_pairs,
                                     best_update=level["best_update"], oracle_score=level["best_score"],
                                     vs_prd=float(response @ s["prd"]["weights"]),
                                     vs_nash=float(response @ s["nash"]["weights"])))
@@ -218,6 +249,7 @@ class P2SRORunner:
         metric = self.oracle.train(roster)
         s["update"] += 1
         s["slice_updates"] += 1
+        level["updates"] += 1
         level["fixed_updates"] += int(cursor == 0)
         level["checkpoint"] = self.artifact("active/.checkpoints", f"o{level['id']:06d}", self.oracle.state())
         rotate = s["slice_updates"] >= cfg.pipeline_refresh_updates
