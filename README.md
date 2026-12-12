@@ -23,6 +23,8 @@ The launch profiles have open-ended budgets. Add `--updates` or `--hours` for a 
 ```bash
 bash scripts/run.sh match --config configs/cr_classic6_v4_pfsp \
   data/cr_classic6_v4_pfsp/latest.pt bot:ScriptedBot
+bash scripts/run.sh match --config configs/cr_xbow_v4_pfsp \
+  bot:HeuristicBot data/cr_xbow_v4_pfsp/latest.pt --pairs 32
 bash scripts/web.sh --device cpu
 PYTHONPATH=python OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 conda run -n pytorch python -m pytest -q
 ```
