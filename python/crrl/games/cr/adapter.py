@@ -16,7 +16,7 @@ from .actor import Actor, actor_forward, sample_heads
 from .arena import DECISION_SECONDS, OBS_VERSION, V5_FEATURE_REVISION, V5_OBS_VERSION, _packing, packing_backend
 from .architectures import BattleNetV4
 from .battle import CommandCritic
-from .battlenet_v5 import BattleNetV5, V5Auxiliary
+from .battlenet_v5 import BattleNetV5, V5Auxiliary, spatial_layout
 from .catalog import CLASSIC6, CLASSIC_DECKS, FIELDS, Catalog, digest as descriptor_digest, pool_names
 from .parallel import ArenaSession
 from .runtime import prepare_runtime
@@ -177,7 +177,7 @@ class Adapter:
         if backend == "native" and not hasattr(self, "_native_packer_digest"):
             self._native_packer_digest = sha256(Path(_packing.__file__).read_bytes()).hexdigest()
         packer = dict(backend=backend, binary=self._native_packer_digest) if backend == "native" else dict(backend=backend)
-        return {**self._evaluation_identity, "packer": packer}
+        return {**self._evaluation_identity, "packer": packer, "v5_spatial_layout": spatial_layout()}
 
     def model(self, config=None):
         self.blueprint()
@@ -366,6 +366,22 @@ class Adapter:
             self._card_family = np.where(static.sum(-1) > 0, static.argmax(-1), -1)
         return self._card_family
 
+    @staticmethod
+    def branch_metrics(current, old, kl, entropy, shares, choice):
+        # H(cmd) = H(gate) + P(play) H(slot | play), likewise for reverse KL.
+        def gate(tree):
+            return torch.stack((tree.cmd[..., 0], tree.cmd[..., 1:].logsumexp(-1)), -1)
+
+        gate_now = gate(current)
+        gate_kl = categorical_kl(gate_now, gate(old))
+        gate_h = categorical_entropy(gate_now)
+        totals = torch.stack((gate_kl, kl[0] - gate_kl, kl[1], gate_h, entropy[0] - gate_h, shares[1], choice))
+        g, s, p, h, slot_h, plays, count = (totals * choice).sum(-1).unbind()
+        return dict(anchor_kl_gate=MetricRatio(g, count), anchor_kl_slot=MetricRatio(s, count),
+                    anchor_kl_pos=MetricRatio(p, count), policy_play_prob=MetricRatio(plays, count),
+                    cond_kl_slot=MetricRatio(s, plays), cond_kl_pos=MetricRatio(p, plays),
+                    cond_entropy_gate=MetricRatio(h, count), cond_entropy_slot=MetricRatio(slot_h, plays))
+
     def extra_metrics(self, current, public, actions, *, conditional_entropies=None):
         position = current.heads[0]
         size = position.legal[..., 1:, :].sum(-1)
@@ -389,8 +405,14 @@ class Adapter:
         # Each usable hand slot contributes once, independent of the sampled action.
         numerators = (ent[..., None] * masks).flatten(0, -2).sum(0)
         supports = masks.flatten(0, -2).sum(0)
-        return {name: MetricRatio(numerator, support) for name, numerator, support in
-                zip(names, numerators.unbind(), supports.unbind(), strict=True)}
+        metrics = {name: MetricRatio(numerator, support) for name, numerator, support in
+                   zip(names, numerators.unbind(), supports.unbind(), strict=True)}
+        if actions is not None:
+            cmd = actions[..., 0]
+            selected = (cmd > 0) & chosen(usable, (cmd - 1).clamp_min(0))
+            actual = chosen(entropy, (cmd - 1).clamp_min(0))
+            metrics["sampled_pos_entropy"] = MetricRatio((actual * selected).sum(), selected.sum())
+        return metrics
 
     def rollout_metrics(self, rollout):
         active = rollout.active
@@ -464,6 +486,7 @@ class Adapter:
                     deck_score[deck] = float(rollout.scores[completed].mean())
             out.update(deck_score=deck_score, deck_at_cap=deck_at_cap)
         plays = int(play_counts.sum())
+        out["play_decisions"] = plays
         if plays:
             out["elixir_at_play"] = elixir_played / plays
         if active_total:
@@ -498,8 +521,12 @@ class Adapter:
             self._candidate_ids = audited.to(self.device)
             self._active_cards = torch.isin(audited, active).to(self.device)
         if isinstance(pred.aux, V5Auxiliary):
+            if not hasattr(self, "_spatial_pos_weights"):
+                self._spatial_pos_weights = torch.tensor(self.config.train.spatial_pos_weights * 2,
+                                                         device=self.device, dtype=torch.float32)[:, None]
             return v5_auxiliary(pred, targets, index, self.device, self._candidate_ids,
-                                self._active_cards, metrics=self.last_aux_metrics)
+                                self._active_cards, metrics=self.last_aux_metrics, train=self.config.train,
+                                spatial_pos_weights=self._spatial_pos_weights)
         return auxiliary(pred, targets, index, mask, self.device, self._candidate_ids,
                          self._active_cards, metrics=self.last_aux_metrics)
 

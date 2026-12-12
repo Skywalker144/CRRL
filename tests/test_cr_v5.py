@@ -108,6 +108,98 @@ def test_log_play_mode_is_part_of_resume_contract(tmp_path):
         bad.validate()
 
 
+def test_v5_auxiliary_controls_preserve_policy_contract():
+    cfg = config()
+    old = cfg.serializable()
+    for key in ("cycle_easy_weight", "entity_displacement_scope", "spatial_pos_weights"):
+        del old["train"][key]
+    assert Config.from_dict(old) == cfg
+    custom = replace(cfg, train=replace(cfg.train, cycle_easy_weight=.1, entity_displacement_scope="mobile_characters",
+                                        spatial_pos_weights=(1., 2., 3.))).validate()
+    assert Config.from_dict(custom.serializable()) == custom
+    assert cfg.training_config() != custom.training_config() and cfg.signature() == custom.signature()
+    for key, value in (("cycle_easy_weight", -1.), ("cycle_easy_weight", 1.01),
+                       ("entity_displacement_scope", "unknown"), ("spatial_pos_weights", (1., 2.)),
+                       ("spatial_pos_weights", (1., 0., 3.)), ("spatial_pos_weights", (1., 2., math.inf))):
+        with pytest.raises(ValueError, match=key):
+            replace(cfg, train=replace(cfg.train, **{key: value})).validate()
+    with pytest.raises(ValueError, match="matching network mode"):
+        replace(custom, network=Network()).validate()
+
+
+@pytest.mark.native_cr
+def test_cycle_easy_public_rule_and_mobile_tokens():
+    adapter = Adapter(config(), "cpu")
+    with closing(adapter.training_session(6, 6137, shaping=True)) as session:
+        arena, collector = session.arena, session.target_collector
+        support = holes = mobile = 0
+        for _ in range(120):
+            public = session.observe(training=True).public
+            clear, all_four = collector.public_cycle[-1].T
+            incomplete = (arena.get("hand_card")[arena.rows ^ 1] < 0).any(-1)
+            assert not (incomplete & clear).any()
+            holes += incomplete.sum()
+            match = public["enemy_revealed"][..., None] == collector.card_ids[:, None, :] + 1
+            gap = np.where(match, public["enemy_gap"][..., None], 4).min(1)
+            easy = all_four[:, None] | (clear[:, None] & match.any(1))
+            label = collector.cycles[-1]
+            valid = easy & (label >= 0)
+            support += valid.sum()
+            np.testing.assert_array_equal(label[valid], (4 - gap)[valid])
+            kind, flags = (public["ent"][:, :48, V5_ENTITY.index(k)] for k in ("kind", "flags"))
+            expected = ((kind == arena.s.kinds["character"]) & ((flags & arena.s.flags["building"]) == 0)
+                        & (session.entity_rows[:, :48] >= 0))
+            np.testing.assert_array_equal(collector.mobile[-1], expected)
+            mobile += expected.sum()
+            mask = arena.v.masks.reshape(arena.b, -1)[:, 1:2305]
+            first = mask.argmax(-1)
+            session.step(np.column_stack((1 + first // 576, first % 576)) * mask.any(-1)[:, None])
+        assert support > 0 and holes > 0 and mobile > 0
+
+
+def test_v5_auxiliary_gradients_and_denominators():
+    from types import SimpleNamespace
+    from crrl.games.cr.battlenet_v5 import V5Auxiliary
+
+    adapter = Adapter.__new__(Adapter)
+    adapter.device = torch.device("cpu")
+    adapter._candidate_ids = torch.arange(1, 9)
+    adapter._active_cards = torch.ones(8, dtype=torch.bool)
+    base = config()
+    targets = dict(aux_resource_diff=np.zeros((1, 1, 3), np.float32),
+                   aux_resource_future_valid=np.ones((1, 1), bool),
+                   aux_enemy_revealed=np.array([[[1, 2, 0, 0, 0, 0, 0, 0]]]),
+                   enemy_deck_columns=np.arange(8)[None], aux_enemy_cycle=np.array([[[4, 3, 0, 0, 0, 0, 2, -100]]]),
+                   aux_cycle_visibility=np.array([[[True, False]]]),
+                   aux_future_lanes=np.zeros((1, 1, 1, 7), np.float32),
+                   aux_future_lanes_valid=np.ones((1, 1, 1), bool),
+                   aux_future_spatial=np.ones((1, 1, 6, 1), np.uint8),
+                   aux_future_spatial_valid=np.ones((1, 1), bool), aux_privileged_win=np.zeros((1, 1), np.float32),
+                   aux_future_entity=np.zeros((1, 1, 2, 4), np.float32),
+                   aux_future_entity_valid=np.ones((1, 1, 2, 4), bool),
+                   aux_entity_mobile=np.array([[[False, True]]]))
+    for weight in (1., .25, 0.):
+        train = replace(base.train, cycle_easy_weight=weight, entity_displacement_scope="mobile_characters",
+                        spatial_pos_weights=(2., 3., 5.))
+        adapter.config = replace(base, train=train)
+        aux = V5Auxiliary(*(torch.full((1, *shape), .2, requires_grad=True)
+                            for shape in ((3,), (8, 6), (8, 5), (1, 7), (6, 8), (), (2, 4))))
+        index = (np.array([0]), np.array([0]))
+        loss = adapter.auxiliary(SimpleNamespace(aux=aux), None, targets, index, None)
+        loss.backward()
+        metrics = adapter.last_aux_metrics
+        assert metrics["aux_cycle_acc_easy"].support == 2 and metrics["aux_cycle_acc_hard"].support == 5
+        assert metrics["aux_cycle_loss"].support == 5 + 2 * weight
+        assert metrics["aux_entity_move_loss"].support == 2
+        assert aux.entity.grad[0, :, :2].all() and not aux.entity.grad[0, 0, 2:].any()
+        assert aux.entity.grad[0, 1, 2:].all()  # Zero true displacement still supervises a character.
+        assert aux.cards.grad[0, 7, 1:].count_nonzero() == 0
+        assert aux.cycle.grad.norm().item() > 0 if weight else aux.cycle.grad.count_nonzero() == 0
+        gradients = aux.spatial.grad[0, :, 0]
+        torch.testing.assert_close(gradients / gradients[0], torch.tensor([1., 1.5, 2.5] * 2))
+        assert torch.all(aux.spatial.grad[0, :, 1] == aux.spatial.grad[0, 0, 1])
+
+
 def test_policy_cache_fingerprints_entire_checkpoint(tmp_path):
     common = b"a" * (1024 * 1024)
     left, right = tmp_path / "left.pt", tmp_path / "right.pt"
@@ -124,6 +216,7 @@ def test_policy_cache_fingerprints_entire_checkpoint(tmp_path):
 @pytest.mark.native_cr
 def test_evaluation_identity_names_the_resolved_packer(monkeypatch):
     adapter = Adapter(config(run=Run(device="cpu")), "cpu")
+    monkeypatch.delenv("CRRL_V5_SPATIAL_LAYOUT", raising=False)
     monkeypatch.setenv("CRRL_CR_PACKER", "auto")
     automatic = adapter.evaluation_identity()
     monkeypatch.setenv("CRRL_CR_PACKER", "native")
@@ -134,6 +227,30 @@ def test_evaluation_identity_names_the_resolved_packer(monkeypatch):
     assert reference["packer"] == {"backend": "numpy"}
     assert reference["implementation"] == automatic["implementation"]
     assert "games/cr/battlenet_v5.py" in reference["implementation"]
+    assert reference["v5_spatial_layout"] == "nchw"
+    monkeypatch.setenv("CRRL_V5_SPATIAL_LAYOUT", "channels_last")
+    assert adapter.evaluation_identity()["v5_spatial_layout"] == "channels_last"
+    monkeypatch.setenv("CRRL_V5_SPATIAL_LAYOUT", "unknown")
+    with pytest.raises(ValueError, match="CRRL_V5_SPATIAL_LAYOUT"):
+        adapter.model()
+
+
+@pytest.mark.gpu
+@pytest.mark.native_cr
+def test_v5_spatial_layout_keeps_fused_adamw_moments(tmp_path, monkeypatch):
+    cfg = config()
+    state = None
+    for layout in ("channels_last", "nchw", "channels_last"):
+        monkeypatch.setenv("CRRL_V5_SPATIAL_LAYOUT", layout)
+        with closing(Trainer(cfg, tmp_path)) as trainer:
+            if state is not None:
+                trainer.restore(state)
+                torch.testing.assert_close(trainer.state()["optimizer"], state["optimizer"], rtol=0, atol=0)
+            assert trainer.net.spatial_nchw == (layout == "nchw")
+            for parameter in trainer.net.parameters():
+                parameter.grad = torch.ones_like(parameter)
+            trainer.optimizer.step()
+            state = trainer.state()
 
 
 def test_two_hot_terminal_margin_and_vtrace():
@@ -279,12 +396,15 @@ def test_v5_native_numpy_public_packet_and_private_geometry():
         for _ in range(45):
             arena.native_packing = True
             first = session.observe(training=True, defer_targets=True)
+            assert first.privileged is None
+            session.record_targets(first)
             arena.native_packing = False
             second = session.observe(training=True, defer_targets=True)
+            expected_private = session.privileged.snapshot()
             for key in first.public:
                 np.testing.assert_array_equal(first.public[key], second.public[key])
-            for key in first.privileged:
-                np.testing.assert_array_equal(first.privileged[key], second.privileged[key])
+            for key in expected_private:
+                np.testing.assert_array_equal(first.privileged[key], expected_private[key])
             assert not ({"id", "battle_id", "cards", "resources"} & first.public.keys())
             assert first.public["scalars"].shape[1] == 17
             orders = session.bot("ScriptedBot", None, np.array([1]))
@@ -306,6 +426,36 @@ def test_v5_native_numpy_public_packet_and_private_geometry():
             short = compact.forward_policy(net, small)
         torch.testing.assert_close(short.cmd, full.cmd)
         torch.testing.assert_close(short.heads[0].logits, full.heads[0].logits)
+
+
+@pytest.mark.native_cr
+@pytest.mark.parametrize("auxiliary_weight", [0., .35])
+def test_deferred_training_views_match_eager_before_step(auxiliary_weight):
+    cfg = config(run=Run(device="cpu"))
+    cfg = replace(cfg, selfplay=replace(cfg.selfplay, cf_regret_weight=.1),
+                  train=replace(cfg.train, auxiliary_weight=auxiliary_weight)).validate()
+    adapter = Adapter(cfg, "cpu")
+    with closing(adapter.session(1, 123, training=True)) as eager, \
+            closing(adapter.session(1, 123, training=True)) as staged:
+        for _ in range(45):
+            expected = eager.observe(training=True)
+            actual = staged.observe(training=True, defer_targets=True)
+            assert actual.privileged is None and not actual.private
+            actions = staged.bot("ScriptedBot", None, np.arange(2))
+            staged.record_targets(actual)
+            for name in ("public", "private", "privileged"):
+                left, right = getattr(expected, name), getattr(actual, name)
+                assert left and left.keys() == right.keys()
+                for key in left:
+                    np.testing.assert_array_equal(left[key], right[key], err_msg=key)
+            eager.step(actions)
+            staged.step(actions)
+        if auxiliary_weight:
+            live = np.ones((45, 2), bool)
+            expected = eager.target_collector.targets(live)
+            actual = staged.target_collector.targets(live)
+            for key in expected:
+                np.testing.assert_array_equal(expected[key], actual[key], err_msg=key)
 
 
 @pytest.mark.native_cr
@@ -497,6 +647,8 @@ def test_tower_targets_use_each_episodes_terminal_snapshot():
     collector.cycles = collector.revealed = np.zeros((3, 2, 8), np.int16)
     collector.deck_columns = np.zeros((2, 8), np.int16)
     collector.track_targets = collector.track_masks = []
+    collector.mobile = np.zeros((3, 2, 48), bool)
+    collector.public_cycle = np.zeros((3, 2, 2), bool)
     live = np.array([[1, 1], [1, 1], [0, 1]], bool)
     result = collector.targets(live)
     np.testing.assert_allclose(result["aux_future_lanes"][0, :, 2, 0], [-.5, -.6])
@@ -535,11 +687,17 @@ def test_v5_eager_graph_public_actions(mode):
 def test_critic_outlives_actor_kl_stop_with_tempering_and_cf(tmp_path):
     base = config()
     cfg = replace(base, train=replace(base.train, kl_limit=1e-12, lr=4e-4, epochs=2,
-                                      behavior_temperature=1.15, shape_weight=.15),
+                                      behavior_temperature=1.15, shape_weight=.15, cycle_easy_weight=.1,
+                                      entity_displacement_scope="mobile_characters", spatial_pos_weights=(10., 4., 8.)),
                   selfplay=replace(base.selfplay, cf_regret_weight=.1)).validate()
     with closing(Trainer(cfg, tmp_path)) as trainer:
         metrics = trainer.train()
         assert metrics["kl_early_stopped"] == 1
+        assert metrics["aux_mobile_move_loss"] == metrics["aux_entity_move_loss"]
+        assert metrics["aux_cycle_easy_support"] + metrics["aux_cycle_hard_support"] > 0
+        assert metrics["play_decisions"] <= metrics["selectable_decisions"]
+        assert metrics["anchor_kl"] == pytest.approx(
+            sum(metrics["anchor_kl_" + branch] for branch in ("gate", "slot", "pos")), abs=1e-7)
         assert metrics["sgd_completion"] < 1
         assert metrics["critic_sgd_steps"] == cfg.train.critic_epochs * math.ceil(
             metrics["decisions"] / cfg.train.critic_minibatch)
@@ -582,6 +740,13 @@ def test_v5_role_and_oracle_resume(tmp_path, mode, monkeypatch):
     assert run(cfg, tmp_path, 2, None, resume=True) == 0
     after = read_json(journal)
     assert after["update"] == 2
+    record, = (tmp_path / "resumes").glob("*.json")
+    segment = read_json(record)
+    assert (segment["restored_update"], segment["start_update"]) == (1, 2)
+    assert segment["archive"] == "source.tar.gz"
+    assert len(segment["checkpoints"]) == (1 if p2 else 3)
+    assert segment["runtime"]["packer"]["backend"] in ("native", "numpy")
+    assert segment["runtime"]["jars"] and segment["runtime"]["v5_spatial_layout"] in ("nchw", "channels_last")
     files = [level["checkpoint"] for level in after["levels"]] if p2 else list(after["active"].values())
     states = [load(tmp_path / name)["privileged_critic"] for name in files]
     assert max(state["steps"] for state in states) >= before["steps"]

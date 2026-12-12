@@ -9,7 +9,7 @@ from crrl.config import SelfPlay
 from crrl.core.action_space import ActionTree, Head, chain_kl, mixture_kl
 from crrl.core.magnets import Magnet, loss
 from crrl.core.psro_solver import bradley_terry_elo, solve_projected_replicator_dynamics, solve_symmetric_nash
-from crrl.core.regularizers import entropy_barrier
+from crrl.core.regularizers import entropy_barrier, entropy_floor
 from crrl.core.returns import gae, lambda_returns
 from crrl.core.surrogates import adaptive_epsilon, clipped_objective, objective
 
@@ -22,7 +22,7 @@ def t(values):
 
 def policy(cmd, direction, distance=None, *, dependent=False, mask=None):
     cmd, direction = t(cmd), t(direction)
-    legal = torch.ones_like(cmd, dtype=torch.bool) if mask is None else torch.tensor(mask)
+    legal = torch.ones_like(cmd, dtype=torch.bool) if mask is None else torch.as_tensor(mask)
     active = torch.tensor([False, True, True])
     heads = [Head(direction.log(), active)]
     if distance is not None:
@@ -115,6 +115,27 @@ def test_surrogate_clipping_and_neurd_gating():
     assert torch.count_nonzero(logits.grad) == 0
 
 
+def test_neurd_ungated_gradient_is_log_softmax():
+    logits = t([.7, .2, .1]).log().requires_grad_()
+    tree = ActionTree.from_logits(logits, torch.ones_like(logits, dtype=torch.bool))
+    action = torch.tensor([1])
+    old, _ = tree.selected(action)
+    objective(replace(SelfPlay(), surrogate="neurd"), tree, action, old, t(1.)).loss.backward()
+    torch.testing.assert_close(logits.grad, t([.7, -.8, .1]))
+
+
+@pytest.mark.parametrize("mask", [[1., 0.], [0., 0.]])
+def test_conditional_entropy_masks_forced_wait(mask):
+    h = t([.279, 0.]).requires_grad_()
+    w = t(mask)
+    barrier = entropy_barrier((h,), (torch.ones_like(h),), (.22,), 1., mask=w)
+    torch.testing.assert_close(barrier, t(0.))
+    floor = entropy_floor((h,), 1., mask=w)
+    torch.testing.assert_close(floor, t(-.279 * mask[0]))
+    (barrier + floor).backward()
+    torch.testing.assert_close(h.grad, -w)
+
+
 def test_factored_ripo_inactive_head():
     model = policy([.2, .3, .5], [[.4, .6], [.9, .1], [.8, .2]])
     cfg = replace(SelfPlay(), surrogate="ripo_factored")
@@ -132,8 +153,44 @@ def test_surrogate_clips_before_exponentiating_extreme_likelihood_ratios():
     large_ratio_loss = np.exp(100 + np.log(float(-advantage[3])))
     torch.testing.assert_close(result.loss, logp.new_tensor([-1.2, 0., .8, large_ratio_loss, 0.]))
     assert result.clipped.tolist() == [True, True, True, True, False]
+    assert result.directional.tolist() == [True, False, True, False, False]
     result.loss.sum().backward()
     torch.testing.assert_close(logp.grad, logp.new_tensor([0., 0., 0., large_ratio_loss, 0.]))
+
+
+def test_factored_partial_stop_and_neurd_ratio_cap():
+    tree = policy([.2, .3, .5], [[.4, .6], [.9, .1], [.8, .2]])
+    action = torch.tensor([1, 0])
+    old = t([.01, .9]).log()
+    result = objective(replace(SelfPlay(), surrogate="ripo_factored"), tree, action, old, t(1))
+    assert result.branch_stops.tolist() == [True, False]
+    assert result.clipped and not result.directional
+    result = objective(replace(SelfPlay(), surrogate="neurd", beta_neurd=20.), tree, action, old, t(1))
+    assert result.directional is None and result.ratio_capped and not result.branch_stops.any()
+
+
+def test_cr_branch_chain_rule_and_support():
+    from crrl.games.cr.adapter import Adapter
+
+    mask = torch.tensor([[True, True, True], [True, False, False]])
+    def tree(cmd, pos):
+        return policy([cmd, [1., 0., 0.]], [[[1., 0.], pos, [.1, .9]]] * 2, mask=mask)
+
+    current = tree([.6, .1, .3], [.2, .8])
+    old = tree([.5, .25, .25], [.4, .6])
+    parts = chain_kl(current, old)
+    entropy, shares = current.entropy()
+    measured = Adapter.branch_metrics(current, old, parts, entropy, shares, t([1., 0.]))
+    def mean(key):
+        metric = measured[key]
+        return metric.numerator / metric.support
+
+    torch.testing.assert_close(mean("policy_play_prob"), t(.4))
+    torch.testing.assert_close(sum(mean(f"anchor_kl_{head}") for head in ("gate", "slot", "pos")),
+                               sum(parts)[0])
+    torch.testing.assert_close(mean("cond_entropy_gate") + .4 * mean("cond_entropy_slot"), entropy[0][0])
+    for head in ("slot", "pos"):
+        torch.testing.assert_close(mean(f"cond_kl_{head}") * .4, mean(f"anchor_kl_{head}"))
 
 
 def test_entropy_barrier_one_sided_and_branch_weight():
@@ -208,7 +265,7 @@ def test_stateless_trainer_resumes_optimizer_and_rng(tmp_path):
         def reset_episode(self, seed, *, shaping):
             self.__init__(self.games, seed)
 
-        def record_targets(self):
+        def record_targets(self, frame):
             pass
 
         def observe(self, *, training=False, defer_targets=False):

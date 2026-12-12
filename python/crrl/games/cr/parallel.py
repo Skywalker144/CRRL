@@ -230,7 +230,12 @@ class ArenaSession:
                 or self.opening_fingerprint(0, pairs) != self.opening_fingerprint(pairs)):
             raise RuntimeError("Paired CR openings differ after switching policy seats")
 
-    def record_targets(self):
+    def record_targets(self, frame: Observation):
+        """Complete the training view of the current observation before stepping."""
+        if self.privileged is not None:
+            frame.privileged = self.privileged.snapshot()
+        if self.training and self.adapter.config.selfplay.cf_regret_weight:
+            frame.private = critic_observation(self.arena)
         if self.target_collector is not None:
             if self.v5:
                 self.target_collector.record(self.arena, self.entity_rows)
@@ -247,12 +252,10 @@ class ArenaSession:
             public, self.entity_rows = value
         else:
             public = value
+        frame = Observation(public, {}, at_cap=self.arena.at_cap() if training else None)
         if training and not defer_targets:
-            self.record_targets()
-        private = (critic_observation(self.arena)
-                   if training and self.training and self.adapter.config.selfplay.cf_regret_weight else {})
-        privileged = self.privileged.snapshot() if training and self.privileged is not None else None
-        return Observation(public, private, privileged, at_cap=self.arena.at_cap() if training else None)
+            self.record_targets(frame)
+        return frame
 
     def observe_views(self, contracts):
         history = self.arena.history(self.arena.get("tick"))

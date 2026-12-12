@@ -146,6 +146,10 @@ class V5Targets(LeagueTargets):
         self.future_pending = deque()
         self.track_targets = []
         self.track_masks = []
+        self.mobile = []
+        self.public_cycle = []
+        self.last_play_count = np.zeros(arena.b, np.int32)
+        self.refill_by = np.full(arena.b, -20, np.int32)
 
     @staticmethod
     def lanes_snapshot(arena):
@@ -161,6 +165,22 @@ class V5Targets(LeagueTargets):
         super().record(arena)
         self.lanes[-1] = self.lanes_snapshot(arena)
         self.record_entities(arena, source_rows[:, :MAX_ENTITY_TOKENS])
+        self.record_cycle_visibility(arena)
+
+    def record_cycle_visibility(self, arena):
+        # Default crforge timeline 16.635.8 spaces refills by at most 20 ticks.
+        # Schedule from public plays only. Shorter late-game cooldowns make this
+        # deliberately conservative. A missing play in the history costs a full hand.
+        n = arena.get("enemy_play_count").reshape(-1)
+        tick = arena.get("tick").reshape(-1)
+        age = arena.get("enemy_play_ticks")[:, 0]
+        new = n - self.last_play_count
+        self.refill_by = np.where(new > 1, tick + 4 * 20, np.where(
+            new == 1, np.maximum(tick - age, self.refill_by + 20), self.refill_by))
+        self.last_play_count[:] = n
+        shown = (arena.get("enemy_play_flags")[:, :4] & arena.s.play_flags["card_shown"]) != 0
+        clear = (tick > self.refill_by) & (shown | (np.arange(4) >= n[:, None])).all(-1)
+        self.public_cycle.append(np.stack((clear, clear & (n >= 4)), -1))
 
     def record_entities(self, arena, selected):
         fields, true = self.entity_fields, arena.training_entities
@@ -169,7 +189,8 @@ class V5Targets(LeagueTargets):
         visible = fields["entity.visible"].reshape(b, cap).astype(bool)
         order = np.argsort(~visible, axis=1, kind="stable")
         seat, game = arena.rows[:, None], arena.rows[:, None] // 2
-        slots = order[seat, selected.clip(min=0)]
+        indices = selected.clip(min=0)
+        slots = order[seat, indices]
         identity = fields["entity.battle_id"][game, slots]
         seat_id = fields["entity.id"].reshape(b, cap)[seat, slots]
         valid = (selected >= 0) & (seat_id >= 0) & live[:, None]
@@ -179,10 +200,13 @@ class V5Targets(LeagueTargets):
         raw = arena.raw[:, arena.s.header_ints:].reshape(b, arena.s.max_entities, arena.s.entity_ints)
         # Check selected rows on the schema boundary, including after native truncation.
         for key in ("row", "x", "y", "kind", "side"):
-            a = raw[seat, selected.clip(min=0), arena.s.entity[key]]
+            a = raw[seat, indices, arena.s.entity[key]]
             v = fields["entity." + key].reshape(b, cap)[seat, slots]
             if np.any(valid & (a != v)):
                 raise ValueError(f"CR entity row mapping differs on {key}")
+        flags = raw[seat, indices, arena.s.entity["flags"]]
+        character, building = arena.entity_types(fields["entity.kind"].reshape(b, cap)[seat, slots], flags)
+        self.mobile.append(valid & character & ~building)
         current_x = fields["entity.x"].reshape(b, cap)[seat, slots]
         current_y = fields["entity.y"].reshape(b, cap)[seat, slots]
         self.future_pending.append((identity.copy(), current_x, current_y, valid))
@@ -248,11 +272,12 @@ class V5Targets(LeagueTargets):
             valid[:count] = self.track_masks
         return dict(result, aux_future_lanes=np.stack(future, axis=2),
                     aux_future_lanes_valid=np.broadcast_to(live[..., None], (time, seats, len(AUX_HORIZONS))),
-                    aux_future_entity=tracked, aux_future_entity_valid=valid)
+                    aux_future_entity=tracked, aux_future_entity_valid=valid,
+                    aux_entity_mobile=np.stack(self.mobile), aux_cycle_visibility=np.stack(self.public_cycle))
 
 
 
-def card_auxiliary(logits, columns, classes, revealed, candidate_ids, active, *, metrics=None):
+def card_auxiliary(logits, columns, classes, revealed, candidate_ids, active, *, metrics=None, easy=None):
     """Learn marginal membership and condition cycle labels on actual deck members."""
     membership, cycles = logits[..., 0], logits[..., 1:]
     played = (revealed[..., None] == candidate_ids).any(dim=1)
@@ -290,6 +315,9 @@ def card_auxiliary(logits, columns, classes, revealed, candidate_ids, active, *,
             revealed_count = played.sum(1)
             valid = classes >= 0
             correct = deck_cycles.argmax(-1) == classes
+            if easy is not None:
+                for name, subset in (("easy", valid & easy), ("hard", valid & ~easy)):
+                    metrics[f"aux_cycle_acc_{name}"] = MetricRatio((correct & subset).sum(), subset.sum())
             seen_hand = complete & (revealed_count >= 4)
             seen_cycle = valid & (revealed_count[:, None] == 8)
             metrics.update(
@@ -352,7 +380,14 @@ def auxiliary(prediction, targets, index, mask, device, candidate_ids, active_ca
             + weights["future_spatial"] * mean(spatial_error, get("future_spatial_valid")))
 
 
-def v5_auxiliary(prediction, targets, index, device, candidate_ids, active_cards, *, metrics):
+def cycle_objective(error, valid, easy, weight):
+    # Avoid changing the normalization when only a small positive weight remains.
+    weights = torch.where(easy, weight, 1.) * valid
+    return (error * weights).sum(), weights.sum()
+
+
+def v5_auxiliary(prediction, targets, index, device, candidate_ids, active_cards, *, metrics,
+                 train, spatial_pos_weights):
     def get(key):
         return to_device(targets[key][index], device)
 
@@ -381,19 +416,28 @@ def v5_auxiliary(prediction, targets, index, device, candidate_ids, active_cards
     revealed = revealed.masked_fill(revealed == 0, torch.iinfo(revealed.dtype).max).sort(-1).values
     match = revealed[..., None] == candidate_ids
     merged = (cycle.transpose(1, 2) @ match.to(cycle.dtype)).transpose(1, 2)
-    cycles = torch.where(match.any(1)[..., None], merged, cards[..., 1:])
+    played = match.any(1)
+    cycles = torch.where(played[..., None], merged, cards[..., 1:])
     card_logits = torch.cat((cards[..., :1], cycles), -1)
     columns = to_device(targets["enemy_deck_columns"][index[1]], device).long()
     classes = get("aux_enemy_cycle").long()
+    clear, four = get("aux_cycle_visibility").unbind(-1)
+    easy = four[:, None] | (clear[:, None] & played.gather(1, columns))
     deck_loss, cycle_error = card_auxiliary(card_logits, columns, classes, revealed, candidate_ids,
-                                           active_cards, metrics=metrics)
-    cycle_loss = reduce("aux_cycle_loss", cycle_error, classes >= 0)
+                                           active_cards, metrics=metrics, easy=easy)
+    valid = classes >= 0
+    if train.cycle_easy_weight == 1:
+        cycle_loss = reduce("aux_cycle_loss", cycle_error, valid)
+    else:
+        total, mass = cycle_objective(cycle_error, valid, easy, train.cycle_easy_weight)
+        metrics["aux_cycle_loss"] = MetricRatio(total.detach(), mass)
+        cycle_loss = total / mass.masked_fill(mass == 0, 1)
     tower_error = F.smooth_l1_loss(towers, get("aux_future_lanes"), beta=.1, reduction="none")
     tower_loss = reduce("aux_tower_loss", tower_error, get("aux_future_lanes_valid")[..., None])
 
     bits = torch.arange(8, device=device)
     heat = ((get("aux_future_spatial")[..., None] >> bits) & 1).flatten(-2).float()
-    spatial_error = F.binary_cross_entropy_with_logits(spatial, heat, pos_weight=spatial.new_tensor(8.),
+    spatial_error = F.binary_cross_entropy_with_logits(spatial, heat, pos_weight=spatial_pos_weights,
                                                        reduction="none").mean((1, 2))
     spatial_loss = reduce("aux_spatial_loss", spatial_error, get("aux_future_spatial_valid"))
     distill = reduce("aux_distill_loss",
@@ -406,9 +450,19 @@ def v5_auxiliary(prediction, targets, index, device, candidate_ids, active_cards
     life = F.binary_cross_entropy_with_logits(entity[..., 0], entity_targets[..., 0], reduction="none")
     health = F.smooth_l1_loss(entity[..., 1].sigmoid(), entity_targets[..., 1], beta=.1, reduction="none")
     displacement = F.smooth_l1_loss(entity[..., 2:].tanh(), entity_targets[..., 2:], beta=.1, reduction="none")
+    mobile = to_device(targets["aux_entity_mobile"][entity_index], device)
+    mobile_valid = entity_valid & mobile[..., None]
+    with torch.no_grad():
+        reduce("aux_mobile_alive_loss", life, mobile_valid[..., 0])
+        reduce("aux_mobile_hp_loss", health, mobile_valid[..., 1])
+        if train.entity_displacement_scope == "legacy":
+            reduce("aux_mobile_move_loss", displacement, mobile_valid[..., 2:])
+    move_valid = mobile_valid if train.entity_displacement_scope == "mobile_characters" else entity_valid
     entity_loss = (reduce("aux_entity_alive_loss", life, entity_valid[..., 0])
                    + reduce("aux_entity_hp_loss", health, entity_valid[..., 1])
-                   + reduce("aux_entity_move_loss", displacement, entity_valid[..., 2:]))
+                   + reduce("aux_entity_move_loss", displacement, move_valid[..., 2:]))
+    if train.entity_displacement_scope == "mobile_characters":
+        metrics["aux_mobile_move_loss"] = metrics["aux_entity_move_loss"]
     w = LEAGUE_AUX_WEIGHTS
     return (w["resource_diff"] * resource_loss + w["enemy_deck"] * deck_loss + w["enemy_cycle"] * cycle_loss
             + w["future_lanes"] * tower_loss + w["future_spatial"] * spatial_loss

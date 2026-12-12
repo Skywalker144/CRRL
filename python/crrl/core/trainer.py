@@ -19,7 +19,7 @@ from ..games.cr.privileged_critic import SHAPE_BOUND, VALUE_CONTRACT, paired_val
 from ..games.base import GameAdapter, MetricRatio, RolloutBatch, RolloutFrames, to_device
 from ..provenance import cpu_state, load
 from . import magnets, regularizers, returns, surrogates
-from .action_space import chain_kl
+from .action_space import chain_kl, chosen
 from .frozen_cache import FrozenPolicyCache
 from .league import MainMixture, resident_roster
 from .recurrent import RecurrentBatches, is_boundary
@@ -110,9 +110,9 @@ def reduce_minibatch_metrics(minibatch_sizes, minibatch_fields, minibatch_metric
                 totals[name][0] += numerator
                 totals[name][1] += support
         for name, value in measured.items():
-            if name == "clip_idle":
+            if name in ("clip_idle", "clip_directional_idle"):
                 weight, contribution = idle_count, value
-            elif name == "clip_active":
+            elif name in ("clip_active", "clip_directional_active"):
                 weight, contribution = choice_n - idle_count, value
             elif name == "clip_fraction":
                 weight, contribution = choice_n, value * choice_n
@@ -125,6 +125,10 @@ def reduce_minibatch_metrics(minibatch_sizes, minibatch_fields, minibatch_metric
                 totals[name][0] += contribution
                 totals[name][1] += weight
     result = {key: value / weight for key, (value, weight) in totals.items()}
+    for group in ("easy", "hard"):
+        key = f"aux_cycle_acc_{group}"
+        if key in totals:
+            result[f"aux_cycle_{group}_support"] = int(totals[key][1])
     return result, total_choice_n
 
 
@@ -410,7 +414,9 @@ class Trainer:
                 if has_shape:
                     transfers.send("shape", positions, out.shape)
                 staged.append((seats, positions, keep_stats, has_behavior, has_shape))
-            session.record_targets()
+            # The simulator still holds the pre-action frame. Pack training-only
+            # inputs while the actor forwards and output copies are in flight.
+            session.record_targets(frame)
             transfers.wait()
             result_fields = transfers.arrays
             for seats, positions, keep_stats, has_behavior, has_shape in staged:
@@ -738,7 +744,8 @@ class Trainer:
                     return value.mean() if choice_w is None else (value * choice_w).sum() / choice_denom
 
                 with torch.set_grad_enabled(train.anchor_beta > 0):
-                    anchor_kl = mean_choice(sum(chain_kl(current, old_tree)))
+                    anchor_parts = chain_kl(current, old_tree)
+                    anchor_kl = mean_choice(sum(anchor_parts))
                 if train.kl_limit > 0:
                     if rollout.selectable is not None:
                         choice_n = np.count_nonzero(rollout.selectable[index])
@@ -799,10 +806,10 @@ class Trainer:
                 if q_loss is not None:
                     loss = loss + q_loss + cfg.cf_regret_weight * cf_loss
                 if cfg.exploration == "entropy_floor":
-                    loss = loss + regularizers.entropy_floor(entropy, cfg.exploration_alpha)
+                    loss = loss + regularizers.entropy_floor(entropy, cfg.exploration_alpha, mask=choice_w)
                 elif use_barrier:
                     loss = loss + regularizers.entropy_barrier(entropy, shares, self.config.entropy_minima(),
-                                                               cfg.exploration_alpha)
+                                                               cfg.exploration_alpha, mask=choice_w)
                 aux_loss = None
                 if train.auxiliary_weight:
                     aux_loss = adapter.auxiliary(pred, private, auxiliary, index, slice(None))
@@ -839,7 +846,10 @@ class Trainer:
                                        for head, kl in zip(adapter.head_names, ema_kl, strict=True)})
                     for head, ent, share in zip(adapter.head_names, entropy, shares, strict=True):
                         values[f"entropy_{head}"] = ent.mean()
-                        values[f"cond_entropy_{head}"] = MetricRatio(ent.sum(), share.sum())
+                        values[f"cond_entropy_{head}"] = (MetricRatio(ent.sum(), share.sum()) if valid is None
+                                                         else MetricRatio((ent * choice_w).sum(), (share * choice_w).sum()))
+                    if hasattr(adapter, "branch_metrics"):
+                        values.update(adapter.branch_metrics(current, old_tree, anchor_parts, entropy, shares, choice_w))
                     if hasattr(adapter, "extra_metrics"):
                         values.update(adapter.extra_metrics(current, public, actions,
                                                             conditional_entropies=conditional_entropies))
@@ -851,6 +861,20 @@ class Trainer:
                     values.update(clip_fraction=mean_choice(objective.clipped.float()),
                                   clip_idle=(objective.clipped & idle).sum(),
                                   clip_active=(objective.clipped & active_action).sum(), idle_count=idle.sum())
+                    if objective.directional is not None:
+                        values.update(clip_directional_idle=(objective.directional & idle).sum(),
+                                      clip_directional_active=(objective.directional & active_action).sum())
+                    if objective.branch_stops is not None:
+                        prefix = "neurd_gate" if objective.ratio_capped is not None else "clip_directional"
+                        for i, name in enumerate(adapter.head_names):
+                            support = idle | active_action
+                            if i:
+                                support = support & chosen(current.heads[i - 1].active, actions[..., 0])
+                            values[f"{prefix}_{name}"] = MetricRatio(
+                                (objective.branch_stops[..., i] & support).sum(), support.sum())
+                    if objective.ratio_capped is not None:
+                        values["neurd_ratio_cap"] = MetricRatio((objective.ratio_capped & (idle | active_action)).sum(),
+                                                               (idle | active_action).sum())
                     if choice_count is not None:
                         values["choice_count"] = choice_count
                     minibatch_sizes.append(batch_n)
@@ -918,14 +942,23 @@ class Trainer:
                 rng=self.privileged_rng.bit_generator.state)
         return state
 
-    def restore(self, payload):
+    def validate_state(self, payload, *, expected_update=None, expected_scope=None):
         source = verify_policy(payload["policy"], self.adapter)
+        if source.training_config() != self.config.training_config():
+            raise ValueError("Effective training configuration differs from checkpoint")
+        update = payload["update"]
+        if (type(update) is not int or update < 0 or payload["policy"]["update"] != update
+                or (expected_update is not None and update != expected_update)):
+            raise ValueError("Learner update differs from policy or journal")
+        if expected_scope is not None and payload["scope"] != expected_scope:
+            raise ValueError("Learner scope differs from journal")
         if self.privileged_critic is not None:
-            if source.training_config() != self.config.training_config():
-                raise ValueError("Effective V5 training configuration differs from checkpoint")
             private = payload.get("privileged_critic")
             if not isinstance(private, dict) or private.get("version") != VALUE_CONTRACT:
                 raise ValueError("Incompatible PrivilegedCritic checkpoint")
+
+    def restore(self, payload, *, expected_update=None, expected_scope=None):
+        self.validate_state(payload, expected_update=expected_update, expected_scope=expected_scope)
         self.reset(payload["scope"], payload["seed"], None, reuse_initial=True)
         self.net.load_state_dict(payload["network"])
         self.ema.load_state_dict(payload["policy"]["model"])
@@ -935,6 +968,7 @@ class Trainer:
         if self.critic_optimizer is not None:
             self.critic_optimizer.load_state_dict(payload["critic_optimizer"])
         if self.privileged_critic is not None:
+            private = payload["privileged_critic"]
             self.privileged_critic.load_state_dict(private["model"])
             self.privileged_optimizer.load_state_dict(private["optimizer"])
             self.privileged_steps = private["steps"]

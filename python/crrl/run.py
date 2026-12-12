@@ -12,7 +12,7 @@ from . import ROOT
 from .config import Config, validate_budget
 from .profiles import default_output, load_profile
 from .provenance import (append_metric, digest, lease, load, read_json, reconcile_metrics, save,
-                         snapshot_source, write_json)
+                         record_resume, snapshot_source, verify_digest, write_json)
 
 
 def limit_cuda_allocator(device, mib, *, dry_run=False):
@@ -56,7 +56,10 @@ def saved_state(output: Path, config: Config):
         return None
     if _training_config(read_json(output / "config.json")) != config.training_config():
         raise ValueError(f"Effective configuration differs from the run at {output}")
-    return read_json(path)
+    state = read_json(path)
+    if state.get("last_metric") is not None and state["last_metric"]["update"] != state["update"]:
+        raise ValueError("Last metric update differs from journal")
+    return state
 
 
 def publish(output, policy, *, historical, max_snapshots=None):
@@ -87,30 +90,35 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
         config_file = output / "config.json"
         if state is not None and (not resume or weights is not None):
             raise ValueError(f"{output} already has training state. Use --resume or a new output directory.")
-        if (state is not None and config_file.is_file()
-                and Config.from_dict(read_json(config_file)) != config):
-            write_json(config_file, config.serializable())
-        if state is None and config_file.is_file():
-            if not resume or _training_config(read_json(config_file)) != config.training_config():
-                raise ValueError(f"Existing run initialization at {output} requires --resume with the same configuration")
-            if Config.from_dict(read_json(config_file)) != config:
+        initialization = output / "initialization.json"
+        ready = config_file.is_file()
+        started = initialization.is_file()
+        restoring = resume and (ready or started)
+        if state is None:
+            if not ready:
+                collisions = ("latest.pt", "metrics.jsonl", "checkpoints", "opponents",
+                              "population", "main", "active", "magnets")
+                if not started:
+                    collisions += ("source.json", "source.tar.gz")
+                if any((output / name).exists() for name in collisions):
+                    raise ValueError(f"Existing artifacts at {output} require their original run configuration")
+            if ready or started:
+                source = read_json(initialization)
+                recorded = read_json(config_file) if ready else source.get("config")
+                if not resume or recorded is None or _training_config(recorded) != config.training_config():
+                    raise ValueError(f"Existing run initialization at {output} requires --resume with the same configuration")
+                if weights is not None and str(weights.resolve()) != source["weights"]:
+                    raise ValueError("Initialization weights differ from the recorded source")
+                weights = None if source["weights"] is None else Path(source["weights"])
+                if weights is not None:
+                    verify_digest(weights, source["sha256"])
+            else:
+                write_json(initialization, dict(config=config.serializable(),
+                                                weights=str(weights.resolve()) if weights else None,
+                                                sha256=digest(weights) if weights else None))
+            if not ready:
+                snapshot_source(output, ROOT, config.run.device, recover_initial=started)
                 write_json(config_file, config.serializable())
-        if state is None and config_file.exists():
-            source = read_json(output / "initialization.json")
-            if weights is not None and str(weights.resolve()) != source["weights"]:
-                raise ValueError("Initialization weights differ from the recorded source")
-            weights = None if source["weights"] is None else Path(source["weights"])
-            if weights is not None and digest(weights) != source["sha256"]:
-                raise ValueError("Recorded initialization weights changed")
-        if state is None and not config_file.exists():
-            collisions = ("latest.pt", "metrics.jsonl", "checkpoints", "opponents", "population",
-                          "main", "active", "magnets")
-            if any((output / name).exists() for name in collisions):
-                raise ValueError(f"Existing artifacts at {output} require their original run configuration")
-            write_json(output / "initialization.json", {"weights": str(weights.resolve()) if weights else None,
-                                                        "sha256": digest(weights) if weights else None})
-            snapshot_source(output, ROOT, config.run.device)
-            write_json(config_file, config.serializable())
 
         trainer = Trainer(config, output)
         resources.callback(trainer.close)
@@ -148,7 +156,8 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
                 state = dict(update=0, elapsed=0.0, checkpoint=initial, pool=pool.state_dict(), last_metric=None)
                 write_json(pointer, state)
             else:
-                trainer.restore(load(output / state["checkpoint"]))
+                trainer.restore(load(output / state["checkpoint"]), expected_update=state["update"],
+                                expected_scope="learner")
                 pool.restore(state["pool"])
 
         def deployment():
@@ -189,10 +198,14 @@ def run(config: Config, output: Path, updates: int | None, hours: float | None,
 
         reconcile_metrics(metrics_file, state["update"], state["last_metric"])
         deploy = deployment()
+        if Config.from_dict(read_json(config_file)).serializable() != config.serializable():
+            write_json(config_file, config.serializable())
         historical = state["update"] % config.run.snapshot_every == 0 or complete(state, updates, hours)
         publish(output, deploy, historical=historical, max_snapshots=publication_limit)
         if p2sro:
             p2sro.publish_population()
+        if restoring:
+            record_resume(output, ROOT, config, state, trainer.adapter.evaluation_identity())
         if resume and mode == "mixed_league":
             last_evaluation = max((output / "evaluation").glob("update-*.json"), default=None)
         recovered_elo = False

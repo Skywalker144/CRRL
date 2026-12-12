@@ -54,7 +54,7 @@ class _ChoiceSession:
     def reset_episode(self, seed, *, shaping):
         self.step_number = 0
 
-    def record_targets(self):
+    def record_targets(self, frame):
         pass
 
     def observe(self, *, training, defer_targets=False):
@@ -143,7 +143,8 @@ def test_cr_forced_wait_does_not_dilute_policy_statistics(tmp_path, monkeypatch)
         actual, expected = masked.train(), choices_only.train()
         assert actual["anchor_kl"] > 0
         assert actual["magnet_loss"] > 0
-        for key in ("policy_loss", "anchor_kl", "magnet_loss", "clip_fraction", "clip_idle", "clip_active"):
+        for key in ("policy_loss", "anchor_kl", "magnet_loss", "clip_fraction", "clip_idle", "clip_active",
+                    "cond_entropy_cmd"):
             assert actual[key] == pytest.approx(expected[key], abs=1e-7)
 
     shaped = replace(config, train=replace(config.train, shape_weight=0.2, kl_limit=0.025))
@@ -159,6 +160,7 @@ def test_cr_forced_wait_does_not_dilute_policy_statistics(tmp_path, monkeypatch)
         result = trainer.train()
         assert not ({"policy_loss", "anchor_kl", "magnet_loss"} & result.keys())
         assert result["clip_fraction"] == 0
+        assert "cond_entropy_cmd" not in result
         assert trainer.lr.factor == 0.5
         assert result["value_bce"] > 0
 

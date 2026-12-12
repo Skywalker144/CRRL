@@ -1,6 +1,7 @@
 """BattleNetV5 public encoding and factorized policy."""
 
 import math
+import os
 from typing import NamedTuple
 
 import torch
@@ -12,6 +13,13 @@ from .architectures import BOARD, CELLS, BattleNetV4, conv3, pooling
 from .arena import V5_SCALARS
 from .architectures import BattleNetV4Block
 from .battle import AUX_HORIZONS, MAX_ENTITY_TOKENS, PublicFeatures, command_logs
+
+
+def spatial_layout():
+    layout = os.environ.get("CRRL_V5_SPATIAL_LAYOUT", "nchw")
+    if layout not in {"nchw", "channels_last"}:
+        raise ValueError("CRRL_V5_SPATIAL_LAYOUT must be nchw or channels_last")
+    return layout
 
 
 class V5Auxiliary(NamedTuple):
@@ -254,7 +262,14 @@ class BattleNetV5(nn.Module):
             self.future_entity = nn.Linear(width, 4)
             nn.init.zeros_(self.value_aux.weight)
             nn.init.zeros_(self.value_aux.bias)
-        nn.utils.convert_conv2d_weight_memory_format(self, torch.channels_last)
+        # Retain the encoder stem's format, including its fused AdamW state.
+        # The spatial GroupNorm blocks are faster with contiguous NCHW convolutions.
+        self.spatial_nchw = spatial_layout() == "nchw"
+        if self.spatial_nchw:
+            nn.utils.convert_conv2d_weight_memory_format(self.encoder.stem, torch.channels_last)
+            nn.utils.convert_conv2d_weight_memory_format(self.fusion, torch.channels_last)
+        else:
+            nn.utils.convert_conv2d_weight_memory_format(self, torch.channels_last)
 
     def prepare_inputs(self, z):
         return self.encoder.prepare_inputs(z)
@@ -372,6 +387,8 @@ class BattleNetV5(nn.Module):
                                size=BOARD, mode="bilinear", align_corners=False)
         sums, maxima = self.encoder.reduce_cells(self.unit_grid(entity).relu(), *unit_segments, peak=True)
         units = torch.cat((sums, maxima), -1).transpose(1, 2).reshape(batch, 48, *BOARD)
+        if self.spatial_nchw:
+            region = region.to(board.dtype)
         board = self.fusion(torch.cat((board, region, units.to(board.dtype)), 1))
         for layer in self.spatial:
             board = board + layer(board)

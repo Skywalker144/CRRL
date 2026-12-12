@@ -134,6 +134,9 @@ class Train:
     critic_minibatch: int = field(default=512, kw_only=True)
     critic_margin_weight: float = field(default=0.25, kw_only=True)
     critic_shape_weight: float = field(default=0.25, kw_only=True)
+    cycle_easy_weight: float = field(default=1., kw_only=True)
+    entity_displacement_scope: str = field(default="legacy", kw_only=True)
+    spatial_pos_weights: tuple[float, ...] = field(default=(8., 8., 8.), kw_only=True)
     recurrent_chunk_len: int = field(default=32, kw_only=True)
     recurrent_burn_in: int = field(default=0, kw_only=True)
 
@@ -162,9 +165,10 @@ LEGACY_PFSP_FIELDS = frozenset({
     "pfsp_adaptive", "historical_ratio_min", "historical_ratio_max",
     "pfsp_target_score", "pfsp_adaptive_gain", "pfsp_forget_rate",
 })
+V5_AUX_FIELDS = {"cycle_easy_weight", "entity_displacement_scope", "spatial_pos_weights"}
 V5_FIELDS = {
     "network": {"memory_mode", "enemy_elixir_input"},
-    "train": {"critic_lr", "critic_epochs", "critic_minibatch", "critic_margin_weight", "critic_shape_weight"},
+    "train": V5_AUX_FIELDS | {"critic_lr", "critic_epochs", "critic_minibatch", "critic_margin_weight", "critic_shape_weight"},
 }
 FRAME_FIELDS = {"network": {"frame_hidden"},
                 "train": {"recurrent_chunk_len", "recurrent_burn_in"}}
@@ -227,7 +231,7 @@ class Config:
             raw = data[name]
             # Checkpoints written before log_play used the linear loss.
             optional = (LEGACY_PFSP_FIELDS if part is SelfPlay else
-                        {"cap_wait_mode"} if part is Train else ())
+                        ({"cap_wait_mode"} | V5_AUX_FIELDS) if part is Train else ())
             if (not isinstance(raw, dict) or set(raw) - schema.keys()
                     or schema.keys() - raw.keys() - set(optional)):
                 raise ValueError(f"Invalid fields in {name}")
@@ -271,6 +275,11 @@ class Config:
             require(n.memory_mode in {"stateless", "event_lstm", "frame_lstm"}, "Unknown network.memory_mode")
             require(n.memory_mode == "stateless" or not self.enemy_elixir_input(),
                     f"{n.memory_mode} requires enemy_elixir_input = false")
+            require(0 <= t.cycle_easy_weight <= 1, "cycle_easy_weight must be in [0, 1]")
+            require(t.entity_displacement_scope in {"legacy", "mobile_characters"},
+                    "Invalid entity_displacement_scope")
+            require(len(t.spatial_pos_weights) == 3 and min(t.spatial_pos_weights) > 0,
+                    "spatial_pos_weights requires three positive weights")
             require(n.heads > 0 and n.width == 32 * n.heads, "BattleNetV5 requires head dimension 32")
             require(min(t.critic_lr, t.critic_epochs, t.critic_minibatch, t.value_weight) > 0
                     and min(t.critic_margin_weight, t.critic_shape_weight) > 0, "Invalid V5 Critic settings")
