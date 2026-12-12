@@ -44,16 +44,20 @@ def command_value_loss(q: Tensor, legal: Tensor, command: Tensor, target: Tensor
     return observed.mean() + 0.05 * anchoring.mean()
 
 
-def entropy_floor(entropy: tuple[Tensor, ...], alpha: float) -> Tensor:
-    return -alpha * sum(h.mean() for h in entropy)
+def _mean(value: Tensor, mask: Tensor | None) -> Tensor:
+    return value.mean() if mask is None else (value * mask).sum() / mask.sum().clamp_min(1)
+
+
+def entropy_floor(entropy: tuple[Tensor, ...], alpha: float, *, mask: Tensor | None = None) -> Tensor:
+    return -alpha * sum(_mean(h, mask) for h in entropy)
 
 
 def entropy_barrier(entropy: tuple[Tensor, ...], shares: tuple[Tensor, ...],
-                    targets: tuple[float, ...], alpha: float) -> Tensor:
+                    targets: tuple[float, ...], alpha: float, *, mask: Tensor | None = None) -> Tensor:
     result = entropy[0].new_zeros(())
     for weighted_entropy, share, target in zip(entropy, shares, targets, strict=True):
-        mass = share.mean().detach()
+        mass = _mean(share, mask).detach()
         # Normalize by branch occupancy while holding that normalizer fixed.
-        conditional = weighted_entropy.mean() / mass.clamp_min(1e-12)
+        conditional = _mean(weighted_entropy, mask) / mass.clamp_min(1e-12)
         result = result + alpha * mass * torch.relu(target - conditional).square()
     return result
