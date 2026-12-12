@@ -271,8 +271,9 @@ def plot_evaluation(output, cfg, rows, main_rows, reports):
 
         _series(ax[1], "Global Bradley–Terry Elo", timeline, (("global_elo", "Global Elo"),),
                 fmt=".0f", pending="Awaiting snapshots")
-        _series(ax[2], "Population Nash Exploitability", timeline,
-                (("restricted_gap", "Restricted Nash Gap"), ("worst_response_adv", "Worst-Response Adv.")),
+        _series(ax[2], "Historical responses and Nash solver residual", timeline,
+                (("restricted_gap", "Nash LP residual"), ("worst_response_adv", "Pool incl. estimates"),
+                 ("empirical_worst_response_adv", "Measured opponents")),
                 percent=True, pending="Awaiting snapshots")
         ax[2].axhline(0.0, ls="--", c=REFERENCE, lw=1.0)
         ax[2].set_ylim(bottom=0.0)
