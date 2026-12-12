@@ -30,11 +30,25 @@ The optional `[checkpoints] max_snapshots` setting keeps the initial deployment 
 
 V5 profiles set `arch = battlenet_v5` and choose `memory_mode = stateless`, `event_lstm` or `frame_lstm`. The stateless X-Bow profile uses the simulator's public opposing-bar estimate. Both recurrent modes require `enemy_elixir_input = false`. All three X-Bow V5 profiles use 512-frame actor minibatches, `auxiliary_weight = 0.35` and compact learner entity batches. The Critic uses `critic_lr`, `critic_epochs`, `critic_minibatch`, `critic_margin_weight` and `critic_shape_weight`. For V5, `value_weight` weights the primary Critic head. V5-only fields are part of the effective configuration and are validated against the selected architecture. [V5 X-Bow settings](../configs/cr_xbow_v5_stateless/) · [Setting registry](../python/crrl/config.py)
 
+V5 accepts three additional `[loss]` fields in `train.cfg`. Older checkpoints use the defaults below. These fields participate in full resume checks and leave the policy signature unchanged. Changing a loss setting requires a separate output. V4 profiles reject all three fields. See [learner supervision](cr.md#learner-supervision).
+
+| Field | Default | Allowed values |
+| --- | --- | --- |
+| `cycle_easy_weight` | `1.0` | A finite number from 0 through 1 |
+| `entity_displacement_scope` | `legacy` | `legacy` or `mobile_characters` |
+| `spatial_pos_weights` | `8, 8, 8` | Three finite positive numbers in building, air, ground order |
+
 The `[loss]` setting `cap_wait_mode` accepts `linear` or `log_play`. The default and legacy checkpoint value is `linear`. The X-Bow V5 profiles use `log_play` at 0.00012 per second after 1.5 seconds of eligibility. The mode and its cost and grace settings are part of the effective training configuration. Use a separate run when changing them. [Regularizer semantics](algorithms.md#surrogate-and-regularization)
 
 `frame_lstm` uses `frame_hidden = 256`, `recurrent_chunk_len = 32` and `recurrent_burn_in = 0` by default. At `minibatch = 512`, each learner step groups up to 16 independent chunks. Positive burn-in replays up to that many earlier frames under current weights without backpropagation. It must be shorter than a chunk. With `frame_lstm`, EMAgnet requires `magnet_ema_interval = update` so each reference's cached trajectory corresponds to a single weight version. [Frame profile](../configs/cr_xbow_v5_frame_lstm/)
 
 `--weights` loads compatible policy weights to start a new run. `--resume` checks the effective training configuration and restores committed learner and deployment weights, update and optimizer-step counts, optimizer, learning-rate controller, magnet, population, opponent statistics, and random generator state. The crforge worker count (`environment.threads`) can be overridden in `env.cfg.local` on each host. Batch sizes, precision, CUDA graph mode, entity compaction and evaluation pair count must match the recorded configuration. Mixed League also checks `max_snapshots` because archive retention affects matchmaking. Fresh simulator sessions draw seeds from the restored run RNG. Each update starts a fresh batch of CR episodes. Runs save their effective `config.json`, Git and platform metadata in `source.json`, a source archive, an update journal, metrics and published checkpoints.
+
+Recovery checks each active learner's local update, embedded policy update and role. The initial `source.json` and `source.tar.gz` stay in place. Each successful restoration adds a file under `resumes/` with the restored and next updates, full checkpoint and configuration hashes, source and archive hashes, Git status, runtime libraries, GPU and packing backend. Matching source content reuses the original or a content-addressed archive in `sources/`. Older initial snapshots without a source hash remain intact. A legacy external initialization receipt matching only the first MiB fails validation. Use a separately authenticated source and a fresh output for that initialization.
+
+Metric recovery validates the full file before replacing it atomically. It warns about historical gaps or an incomplete final JSON record without a newline. Invalid complete records, duplicate updates and reversed updates abort recovery. The committed journal supplies the last record.
+
+Before publishing the initial source snapshot, the run records the effective configuration and initialization weights in `initialization.json`. If startup stops before writing `config.json`, `--resume` uses that receipt to validate the configuration and recover the original source metadata from the archive when needed.
 
 Use a fresh output directory for V5 feature revision 2. Its integer pending cells, entity priorities and event inputs form part of the model contract. Existing V4 policies keep their model contract.
 
