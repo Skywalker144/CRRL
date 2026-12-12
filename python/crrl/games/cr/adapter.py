@@ -17,6 +17,7 @@ from .arena import DECISION_SECONDS, OBS_VERSION, V5_FEATURE_REVISION, V5_OBS_VE
 from .architectures import BattleNetV4
 from .battle import CommandCritic
 from .battlenet_v5 import BattleNetV5, V5Auxiliary, spatial_layout
+from .bots import available_bots
 from .catalog import CLASSIC6, CLASSIC_DECKS, FIELDS, Catalog, digest as descriptor_digest, pool_names
 from .parallel import ArenaSession
 from .runtime import prepare_runtime
@@ -124,7 +125,8 @@ class Adapter:
         else:
             names = self.deck
         self.catalog = Catalog(names=names)
-        self.bots = ("ScriptedBot", "PekkaBot") if deck == "pekka-bridge" else ("ScriptedBot",)
+        # Keep the historical periodic evaluation panel and budget unchanged.
+        self.bots = tuple(name for name in available_bots(self.catalog.names) if name != "HeuristicBot")
         self._blueprint = None
         self._actors = {}
 
