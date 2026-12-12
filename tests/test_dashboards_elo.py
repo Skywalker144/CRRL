@@ -74,6 +74,8 @@ def test_elo_backfill_and_sparse_nash(tmp_path, monkeypatch):
     assert latest["hist_min_score"] == pytest.approx(0.125)
     assert latest["hardest_update"] == 1
     assert latest["worst_response_adv"] == pytest.approx(0.375)
+    assert latest["empirical_worst_response_adv"] == pytest.approx(0.375)
+    assert latest["evaluated_opponents"] == 4
     assert 0 <= latest["restricted_gap"] < 1e-7
     rates = matrices[-1]
     np.testing.assert_array_equal(np.diag(rates), np.full(5, 0.5))
