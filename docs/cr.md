@@ -8,7 +8,7 @@ The actor reads one seat's visible observations and chooses WAIT or one of four 
 | `CRFORGE_TABLES` | `/home/sky/.local/share/crforge/tables/16.635.8` |
 | `JAVA_HOME` | Installed crforge JDK when present |
 
-Expose the Python bridge on `PYTHONPATH` or install it in `pytorch`. Build the native packer using `bash scripts/build.sh`. Set `CRRL_CR_PACKER=native` to require it, or `numpy` to run the reference packer.
+Expose the Python bridge on `PYTHONPATH` or install it in `pytorch`. Run `bash scripts/build.sh` on each host after changes to the [native packer](../cpp/cr_packing/packing.cpp). Set `CRRL_CR_PACKER=native` to require it, or `numpy` to run the [reference packer](../python/crrl/games/cr/arena.py). The default `auto` uses the extension when installed. Rebuild a stale extension before running.
 
 ## Public policy
 
@@ -23,6 +23,8 @@ The full audit supplies common card and entity descriptors. Checkpoints identify
 The V5 Actor retains all four dilated spatial blocks. Their convolutions and the placement and occupancy projections default to NCHW. The encoder stem, fusion convolution and private Critic retain their original weight formats. Set `CRRL_V5_SPATIAL_LAYOUT=channels_last` before process launch to compare the original layout and concatenation path. The default is `nchw`. Evaluation cache identities and resume records include this runtime choice. Weight shapes and policy signatures are unchanged. Reduced-precision rounding can change sampled trajectories.
 
 ## Learner supervision
+
+V5 masks absent targets and unknown projectile destinations before sorting. Original row order breaks ties for packing. Equal public keys among the first 49 rows invalidate both source IDs for tracking, including a tie across the 48-token attention boundary. Source IDs stay outside the Actor inputs. The [privileged view](../python/crrl/games/cr/parallel.py) reads only present slots from the full entity registry, converts physical coordinates to each viewer's frame, then applies the same ordering and horizontal augmentation. Neither packing path advances the simulator.
 
 The auxiliary register produces card-indexed membership and conditional cycle logits over the audited cards. The active pool defines the unknown membership candidates. Known membership receives an exact probability from public reveals and the eight-card constraint. At eight candidates membership loss is zero. Cycle CE uses only true deck cards with a valid hand or first-four queue label. Hand Top-4 uses the product of membership probability and conditional hand probability. Reveal-binned scores use explicit supports. The spatial head classifies live deployed entities as buildings, flying or ground troops on each side. [Targets and coefficients](../python/crrl/games/cr/targets.py)
 
