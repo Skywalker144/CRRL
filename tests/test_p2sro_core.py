@@ -6,7 +6,7 @@ import pytest
 from crrl.config import Config, Environment, Network, Run, SelfPlay, Train
 from crrl.core.p2sro import P2SRORunner
 from crrl.games.base import MatchResult
-from crrl.provenance import load, read_json
+from crrl.provenance import load, read_json, write_json
 
 
 class RPS:
@@ -72,6 +72,11 @@ def test_p2sro_transaction_and_higher_oracle(tmp_path, monkeypatch):
     assert restored.step()["level"] == 1
     assert restored.step()["population"] == 2
     assert restored.state["levels"][0]["id"] == 1
+    admission, = restored.state["admissions"]
+    assert admission["eval_protocol"] == 2
+    assert len({admission[k + "_seed"] for k in ("target", "assess", "admit")}) == 3
+    assert admission["admit_games"] == admission["assess_games"] == 2
+    assert restored.state["matches"][0]["seed"] == admission["admit_seed"]
     assert restored.deployment()["update"] == 3
     assert restored.state["nash"]["duality_gap"] < 1e-7
     matrix = np.asarray(restored.state["win_rates"])
@@ -89,3 +94,28 @@ def test_p2sro_resume_accepts_publication_options_only(tmp_path):
     oracle.config = replace(oracle.config, run=replace(oracle.config.run, seed=123))
     with pytest.raises(ValueError, match="journal does not match"):
         runner.reconcile()
+
+
+def test_p2sro_legacy_panel_and_local_counts(tmp_path):
+    runner = P2SRORunner(RPS(), tmp_path)
+    runner.initialize()
+    runner.step()
+    journal = read_json(runner.journal)
+    journal["levels"][1]["updates"] = 1
+    write_json(runner.journal, journal)
+    with pytest.raises(ValueError, match="oracle update"):
+        runner.reconcile()
+    del journal["eval_protocol"]
+    for level in journal["levels"]:
+        del level["updates"]
+    write_json(runner.journal, journal)
+    runner.reconcile()
+    assert [level["updates"] for level in runner.state["levels"]] == [1, 0]
+    assert runner.panel_seed("assess") == runner.panel_seed("admit") == 0x5031
+    assert runner.panel_seed("target") == 0x504
+    runner.step()
+    runner.step()
+    assert runner.state["admissions"][0]["eval_protocol"] == 1
+    runner.reconcile()
+    assert runner.state["levels"][0]["updates"] == 1
+    assert runner.state["levels"][0]["fixed_updates"] == 0
