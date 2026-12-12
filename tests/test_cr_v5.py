@@ -358,6 +358,82 @@ def test_v5_event_encoder_reads_side_and_adjacent_tick_intervals(mode):
 
 
 @pytest.mark.native_cr
+def test_v5_native_order_ids_and_integer_boundaries():
+    with closing(Adapter(config(), "cpu").training_session(1, 78, shaping=True)) as session:
+        a = session.arena
+        a.flips[:] = [True, False]
+        data = np.zeros((2, 202, len(V5_ENTITY) + len(V5_TIMERS)), np.int32)[:, ::2]
+        data[..., 1] = a.s.kinds["projectile"]
+        data[..., 3] = 1000 + np.arange(101)
+        data[..., 4] = 33500
+        data[..., 16] = -1
+        data[..., 17] = 7300
+        # Different hidden targets and unknown aim coordinates must not break a public tie.
+        data[:, 48, 3] = data[:, 47, 3]
+        data[:, 48, [11, 12, 17]] = [10, 20, 30]
+        data[:, 0, [5, 7, 9, 10, 14]] = [-50000, -50000, 0x8001, 50000, -50000]
+        data[:, 0, len(V5_ENTITY):] = [50000, -50000, 77777, 0, -1, 200000, -200000]
+        data[:, 1, [11, 12, 16, 17]] = [5000, 8000, 3000, 4500]
+        target = np.zeros(data.shape[:2], bool)
+        target[:, 1] = True
+        counts = np.array([101, 0], np.int32)
+        a.native_packing = True
+        native, ids = a.pack_v5(data, counts, target, entity_rows=True)
+        a.native_packing = False
+        expected, reference = a.pack_v5(data, counts, target, entity_rows=True)
+        np.testing.assert_array_equal(ids, reference)
+        for k in expected:
+            np.testing.assert_array_equal(native[k], expected[k])
+            assert native[k].flags.c_contiguous and not native[k][1].any()
+        np.testing.assert_array_equal(ids[0, 46:50], [46, -1, -1, 49])
+        assert (ids[1] == -1).all()
+        assert native["overflow"][0, 0, 31, 16] == 5
+        tokens = native["ent"][0]
+        np.testing.assert_array_equal(tokens[0, [5, 7, 9, 10, 14]], [32767, -32768, -32767, 0, 0])
+        np.testing.assert_array_equal(tokens[0, [11, 12, 16, 17]], [0, 0, -1, -1])
+        np.testing.assert_array_equal(tokens[1, [11, 12, 16, 17]], [13000, 8000, 15000, 4500])
+        np.testing.assert_array_equal(native["timers"][0, 0], data[0, 0, len(V5_ENTITY):])
+        a.native_packing = True
+        for invalid in ([-1, 0], [102, 0]):
+            with pytest.raises(ValueError, match="entity count"):
+                a.pack_v5(data, invalid, target)
+        with pytest.raises(ValueError, match="entity column"):
+            a.pack_v5(data.astype(np.int16), counts, target)
+        data[0, 0, 0] = len(a.v5_cost)
+        with pytest.raises(ValueError, match="vocabulary"):
+            a.pack_v5(data, counts, target)
+
+
+@pytest.mark.native_cr
+def test_v5_sparse_privileged_entity_views():
+    with closing(Adapter(config(), "cpu").training_session(2, 79, shaping=True)) as session:
+        a, critic = session.arena, session.privileged
+        a.flips[:] = [False, True, True, False]
+        # Synthetic fields in a detached copy, including a completely empty game.
+        critic.fields = {k: np.zeros_like(v) for k, v in critic.fields.items() if k.startswith("entity.")}
+        f = critic.fields
+        f["entity.present"][0, [1, 4, 9]] = 1
+        f["entity.kind.true"][:] = a.s.kinds["projectile"]
+        f["entity.side.true"][0, [1, 4, 9]] = [0, 1, 2]
+        f["entity.x.true"][0, [1, 4, 9]] = [1200, 200, 3500]
+        f["entity.y.true"][:] = 30900
+        f["entity.aim_x.true"][0, 1] = -1
+        f["entity.target.true"][0, 4] = -12
+        f["entity.target_x.true"][:] = 15000
+        f["entity.target_y.true"][:] = 20000
+        f["entity.buff_ms.true"][0, 9, 2] = 120000
+        critic.entity_columns = tuple(critic.entity_column(k) for k in V5_ENTITY + V5_TIMERS)
+        a.native_packing = True
+        native = critic.entities()
+        a.native_packing = False
+        expected = critic.entities()
+        for k in expected:
+            np.testing.assert_array_equal(native[k], expected[k])
+        np.testing.assert_array_equal(native["ent"][..., -1].sum(1), [3, 3, 0, 0])
+        assert (native["timers"][..., -1] == 120000).sum() == 2
+
+
+@pytest.mark.native_cr
 def test_v5_native_numpy_public_packet_and_private_geometry():
     cfg = config(run=Run(device="cpu"))
     adapter = Adapter(cfg, "cpu")
@@ -398,8 +474,14 @@ def test_v5_native_numpy_public_packet_and_private_geometry():
             first = session.observe(training=True, defer_targets=True)
             assert first.privileged is None
             session.record_targets(first)
+            native_rows = session.entity_rows
             arena.native_packing = False
             second = session.observe(training=True, defer_targets=True)
+            np.testing.assert_array_equal(native_rows, session.entity_rows)
+            kind, flags = (second.public["ent"][:, :48, V5_ENTITY.index(k)] for k in ("kind", "flags"))
+            character, building = arena.entity_types(kind, flags)
+            np.testing.assert_array_equal(session.target_collector.mobile[-1],
+                                          character & ~building & (session.entity_rows[:, :48] >= 0))
             expected_private = session.privileged.snapshot()
             for key in first.public:
                 np.testing.assert_array_equal(first.public[key], second.public[key])
