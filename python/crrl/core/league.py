@@ -168,6 +168,21 @@ class GenerationalLeague(League):
             if not (self.folder / file).is_file():
                 raise RuntimeError(f"Missing league artifact {file}")
 
+        size = self.config.generation_updates
+        completed, local = divmod(payload["update"], size)
+        generation, index = divmod(completed, 3)
+        phase = ("main", "main-exploiter", "league-exploiter")[index]
+        expected = {"main": (generation + bool(index)) * size + (local if not index else 0)}
+        if index and local:
+            expected[phase] = local
+        if ((generation, phase, local) != (payload["generation"], payload["phase"], payload["local"])
+                or expected.keys() != payload["active"].keys()):
+            raise ValueError("Inconsistent league update or phase")
+        for role, count in expected.items():
+            scope = "league/main" if role == "main" else f"league/{role}-g{generation:04d}"
+            self.trainer.validate_state(load(self.folder / payload["active"][role]),
+                                        expected_update=count, expected_scope=scope)
+
     def estimate(self, candidate, targets):
         return float(np.mean([self.trainer.play(candidate, self.folder / file, self.pairs, 0x1EA6 + self.state["generation"]).score
                               for file in targets]))
@@ -296,8 +311,19 @@ class MixedLeague(League):
 
     def restore(self, payload):
         self.state, self.resident = payload, None
-        for role, file in payload["active"].items():
-            self.track_magnets(role, load(self.folder / file))
+        rounds, index = divmod(payload["update"], len(self.roles))
+        generation = rounds // self.config.generation_updates
+        if (payload["phase"] != self.roles[index] or generation != payload["generation"]
+                or set(payload["active"]) != set(self.roles)):
+            raise ValueError("Inconsistent mixed league update or phase")
+        for i, role in enumerate(self.roles):
+            learner = load(self.folder / payload["active"][role])
+            count = rounds + int(i < index)
+            if i:
+                count -= generation * self.config.generation_updates
+            scope = f"league/{role}-g{generation}" if i else "league/main"
+            self.trainer.validate_state(learner, expected_update=count, expected_scope=scope)
+            self.track_magnets(role, learner)
         referenced = self.files()
         for file in referenced:
             if not (self.folder / file).is_file():
