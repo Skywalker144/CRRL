@@ -14,7 +14,7 @@ import time
 from . import ROOT
 from .config import Config, validate_budget
 from .profiles import default_output, load_profile, profile_path, read_sections
-from .provenance import digest, lease, read_json, save, write_json
+from .provenance import digest, lease, read_json, save, verify_digest, write_json
 from .run import complete, saved_state
 
 SCHEMA = {
@@ -124,8 +124,10 @@ def initialize(plan):
         source = output / "initialization" / (group["name"] + ".pt")
         receipt = source.with_suffix(".json")
         if source.is_file() and receipt.is_file():
-            if read_json(receipt) != {**group, "sha256": digest(source)}:
+            recorded = read_json(receipt)
+            if {k: v for k, v in recorded.items() if k != "sha256"} != group:
                 raise ValueError(f"Shared initialization differs from committed receipt {receipt}")
+            verify_digest(source, recorded["sha256"])
         else:
             config = Config.from_dict(arm["config"])
             config = replace(config, run=replace(config.run, device="cpu"))
@@ -143,9 +145,14 @@ def run_experiment(plan):
     output = Path(plan["work_dir"])
     with lease(output / ".lock") as fd:
         manifest = output / "plan.json"
-        if manifest.is_file() and read_json(manifest) != plan:
-            raise ValueError(f"Experiment plan differs from {manifest}")
-        write_json(manifest, plan)
+        if manifest.is_file():
+            recorded = read_json(manifest)
+            for arm in recorded["arms"]:
+                arm["config"] = Config.from_dict(arm["config"]).serializable()
+            if recorded != plan:
+                raise ValueError(f"Experiment plan differs from {manifest}")
+        else:
+            write_json(manifest, plan)
         queue = [arm for arm in plan["arms"] if not arm_state(arm, plan)]
         status = {a["name"]: {"status": "pending" if a in queue else "complete"} for a in plan["arms"]}
         running = {}
