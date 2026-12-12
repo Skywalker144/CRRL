@@ -364,6 +364,13 @@ def test_full_resume_keeps_deployed_slot_floor(tmp_path):
         state = trainer.state()
         assert state["policy"]["model"]["slot_floor"].item() == 0
         assert state["network"]["slot_floor"].item() > 0
+        with pytest.raises(ValueError, match="update"):
+            trainer.restore(state, expected_update=799)
+        with pytest.raises(ValueError, match="update"):
+            trainer.restore(dict(state, update=799))
+        altered = replace(cfg, train=replace(cfg.train, lr=cfg.train.lr * 2))
+        with pytest.raises(ValueError, match="training configuration"):
+            trainer.restore(dict(state, policy=dict(state["policy"], config=altered.serializable())))
         trainer.restore(state)
         torch.testing.assert_close(trainer.policy()["model"], state["policy"]["model"], atol=0, rtol=0)
         torch.testing.assert_close(trainer.net.state_dict(), state["network"], atol=0, rtol=0)
