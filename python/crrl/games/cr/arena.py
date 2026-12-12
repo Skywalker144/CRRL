@@ -420,6 +420,11 @@ class Arena:
         out[:, 0][slots >= lengths[:, None]] = 0
         return out, lengths[:, None]
 
+    def entity_types(self, kind, flags):
+        character = kind == self.s.kinds["character"]
+        building = (kind == self.s.kinds.get("building", -1)) | (character & ((flags & self.s.flags["building"]) != 0))
+        return character, building
+
     def pack_v5(self, data, counts, target, *, entity_rows=False):
         """Order on publicly expressible properties before applying the seat's horizontal flip."""
         counts = np.ascontiguousarray(counts, dtype=np.int32)
@@ -431,8 +436,7 @@ class Arena:
         kind, maximum = (data[..., V5_ENTITY.index(k)] for k in ("kind", "max_hp"))
         cost = self.v5_cost[data[..., 0] + 1]
         flags = data[..., V5_ENTITY.index("flags")]
-        troop = kind == self.s.kinds["character"]
-        building = (kind == self.s.kinds.get("building", -1)) | (troop & ((flags & self.s.flags["building"]) != 0))
+        troop, building = self.entity_types(kind, flags)
         priority = np.select(
             (kind == self.s.kinds["tower"], building | (troop & ((cost >= 3000) | (maximum >= 700))),
              troop | (kind == self.s.kinds["area"]),
