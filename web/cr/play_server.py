@@ -30,6 +30,7 @@ from crrl.games.cr.actor import sample_cdf
 from crrl.games.cr.adapter import (arena_identity, initial_frame_state, make_model, model_inputs, observation_contract,
                                    observation_version, tensors)
 from crrl.games.cr.arena import Arena
+from crrl.games.cr.bots import available_bots, bot_class
 from crrl.games.cr.catalog import CLASSIC6, CLASSIC_DECKS, Catalog, pool_names
 from crrl.games.cr.replays import visible_frame, write_replay
 from crrl.games.cr.runtime import prepare_runtime
@@ -45,12 +46,6 @@ REPLAY_DIR = DATA / "human" / "cr" / "replays"
 DECK = CLASSIC_DECKS["pekka-bridge"]
 CLASSIC_CARDS = frozenset(card for key in CLASSIC6 for card in CLASSIC_DECKS[key])
 DECK_BY_CARDS = {frozenset(cards): name for name, cards in CLASSIC_DECKS.items()}
-
-
-def bots():
-    from crforge_env.scripted import ScriptedBot
-    from crrl.games.cr.pekka_bot import PekkaBot
-    return {"PekkaBot": PekkaBot, "ScriptedBot": ScriptedBot}
 
 
 STEP_SECONDS = 0.25
@@ -304,23 +299,22 @@ class Match:
         return self._available()
 
     def _available(self):
-        available = bots() if set(self.arena.catalog.names) == set(DECK) else ("ScriptedBot",)
+        available = available_bots(self.arena.catalog.names)
         return {**self._options, **dict.fromkeys(self._mixtures), **dict.fromkeys(available)}
 
     def opponent_choices(self, refresh=False):
         available = self.options() if refresh else self._available()
         classic = self._classic_options.copy()
         if self.classic:
-            classic.update((self.opponent, "ScriptedBot"))
+            classic.add(self.opponent)
+            classic.update(available_bots(self.arena.catalog.names))
         if self.checkpoint_classic:
             classic.add(self.checkpoint.name)
         return dict(game_id=self.id, opponents=list(available), classic_opponents=sorted(classic))
 
     def _load_opponent(self, opponent, path):
         if path is None:
-            if opponent == "PekkaBot" and set(self.arena.catalog.names) != set(DECK):
-                raise ValueError("PekkaBot requires its bridge-spam deck")
-            return self.arena, bots()[opponent]().bind(self.arena.v), None, None
+            return self.arena, bot_class(opponent)().bind(self.arena.v), None, None
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         if checkpoint.get("version") != CHECKPOINT_VERSION or checkpoint.get("kind") not in POLICY_KINDS:
             raise ValueError("Expected a CRRL policy checkpoint")
