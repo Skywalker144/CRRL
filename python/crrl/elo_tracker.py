@@ -92,6 +92,8 @@ def _diagnostics(update, rates, opponents):
     lowest = min(opponents, key=opponents.get, default=None)
     return dict(update=update, hist_mean_score=float(np.mean(list(opponents.values()))) if opponents else None,
                 hist_min_score=opponents.get(lowest), hardest_update=lowest,
+                evaluated_opponents=len(opponents),
+                empirical_worst_response_adv=(max(0., .5 - opponents[lowest]) if opponents else None),
                 restricted_gap=solve_symmetric_nash(rates).duality_gap,
                 worst_response_adv=float(max(0.0, np.max(0.5 - rates[-1, :]))))
 
