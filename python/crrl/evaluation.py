@@ -17,7 +17,7 @@ from .games.cr.adapter import initial_frame_state, observation_contract
 from .games.cr.catalog import CLASSIC6, CLASSIC_DECKS
 from .games.cr.parallel import OpeningPlan, opening_plan
 from .games.base import MatchResult
-from .provenance import load, read_json, write_json
+from .provenance import digest_stream, load, read_json, write_json
 
 MATCH_CACHE_VERSION = 8
 
@@ -33,14 +33,6 @@ def load_entrant(adapter, entrant):
     model = initialized(adapter, 0, lambda: adapter.model(source))
     model.load_state_dict(checkpoint["model"])
     return model.eval().requires_grad_(False)
-
-
-def digest_stream(stream):
-    """Hash an open evaluation input through EOF."""
-    full = hashlib.sha256()
-    for block in iter(lambda: stream.read(1024 * 1024), b""):
-        full.update(block)
-    return full.hexdigest()
 
 
 def _cache_entrant(entrant, files):
